@@ -1,0 +1,26 @@
+[package]
+name = "rompatch"
+version = "0.1.0"
+edition = "2021"
+description = "Delta-patching utility for retro ROMs (library core)"
+license = "GPL-3.0"
+
+[dependencies]
+flips = "0.2.1"
+crc32fast = "1.4"
+thiserror = "1.0"
+yansi = "1.0"
+rxdelta = { git = "https://github.com/Lotlab/rxdelta3", tag = "v0.2.2" }
+indicatif = "0.17"
+rayon = "1.12"
+# Phase 4c: xdelta3 *creation*. rxdelta is decode-only, so the encoder is the vendored
+# xdelta3 3.2.2 C library in its own crate (unsafe FFI + the C build stay isolated there).
+xdelta3-sys = { path = "xdelta3-sys" }
+
+# Integration tests in tests/ are separate crates: they link against `rompatch`
+# as an external library and therefore CANNOT see its regular dependencies.
+# Any crate a test uses directly must be listed here too.
+[dev-dependencies]
+indicatif = "0.17"
+rayon = "1.12"
+rxdelta = { git = "https://github.com/Lotlab/rxdelta3", tag = "v0.2.2" }

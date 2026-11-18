@@ -1,0 +1,33 @@
+[package]
+name = "xdelta3-sys"
+version = "0.1.0"
+edition = "2021"
+description = "Vendored xdelta3 3.2.2 C encoder (LZMA secondary) for rompatch — safe encode() wrapper over xd3_encode_memory"
+license = "Apache-2.0"
+links = "xdelta3"
+
+[dependencies]
+libc = "0.2"
+
+# DIRECT dependency on lzma-sys, deliberately:
+# `links = "lzma"` metadata (DEP_LZMA_ROOT / DEP_LZMA_INCLUDE) is handed to the build
+# scripts of *direct dependents* only. rxdelta -> xz2 -> lzma-sys would NOT give our
+# build script the include path, so we depend on it ourselves.
+#
+# This is safe against double-compiling liblzma: rompatch's pinned rxdelta v0.2.2 pulls
+# xz2 { features = ["static"] } -> lzma-sys 0.1.20 (see Cargo.lock), the exact version
+# and feature we request here. Cargo resolves ONE lzma-sys for the graph, so liblzma.a
+# is compiled once and the symbols unify. Cargo unifies features across the graph, so
+# the `static` feature rxdelta requests applies to the same build.
+[dependencies.lzma-sys]
+version = "0.1.20"
+features = ["static"]
+
+[dev-dependencies]
+# The spike's acceptance test is "our encode() output decodes through OUR decoder".
+# Same pinned git dependency (same tag => same Cargo.lock entry) as rompatch uses.
+rxdelta = { git = "https://github.com/Lotlab/rxdelta3", tag = "v0.2.2" }
+
+[build-dependencies]
+cc = "1.1"
+pkg-config = "0.3"

@@ -1,0 +1,8 @@
+/target
+*.rom
+*.patched.*
+*.bps
+*.pps
+*.ips
+*.ups
+*.xd3

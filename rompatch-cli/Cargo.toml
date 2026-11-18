@@ -1,0 +1,15 @@
+[package]
+name = "rompatch-cli"
+version = "0.1.0"
+edition = "2021"
+description = "rompatch command-line interface"
+license = "GPL-3.0"
+
+[[bin]]
+name = "rompatch"
+path = "src/main.rs"
+
+[dependencies]
+rompatch = { path = "../rompatch" }
+clap = { version = "4.5", default-features = false, features = ["std"] }
+yansi = "1.0"

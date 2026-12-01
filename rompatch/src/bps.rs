@@ -1,6 +1,7 @@
 //! BPS (Beat Patch System) support, powered by the Flips C library.
 
 use std::path::Path;
+use crate::output;
 use crate::RomPatchError;
 
 /// Apply a BPS patch to a source ROM, returning the patched bytes.
@@ -31,10 +32,10 @@ pub fn apply_bps(source: &Path, patch: &Path) -> Result<Vec<u8>, RomPatchError> 
     Ok(output.as_ref().to_vec())
 }
 
-/// Create a BPS patch that transforms `source` into `target`.
+/// Create a BPS patch from source and target bytes, returning the patch bytes.
 ///
 /// Uses `flips::BpsLinearBuilder` under the hood (linear patch, no delta
-/// compression). Returns the patch bytes.
+/// compression). Kept for tests that need the raw patch bytes.
 pub fn create_bps_patch(source: &[u8], target: &[u8]) -> Result<Vec<u8>, RomPatchError> {
     let mut builder = flips::BpsLinearBuilder::new();
     builder.source(source).target(target);
@@ -44,17 +45,22 @@ pub fn create_bps_patch(source: &[u8], target: &[u8]) -> Result<Vec<u8>, RomPatc
 }
 
 /// Create a BPS patch file from source and target ROM files.
+///
+/// Uses `flips::BpsLinearBuilder` under the hood (linear patch, no delta
+/// compression). Kept for the `create()` dispatcher and tests.
 pub fn create_bps(source: &Path, target: &Path, out: &Path) -> Result<CreateBpsReport, RomPatchError> {
     let source_bytes = std::fs::read(source)?;
     let target_bytes = std::fs::read(target)?;
 
-    let patch_bytes = create_bps_patch(&source_bytes, &target_bytes)?;
-    std::fs::write(out, &patch_bytes)?;
+    let mut builder = flips::BpsLinearBuilder::new();
+    builder.source(&source_bytes).target(&target_bytes);
+    let patch = builder.build()?;
+    output::write_atomic(out, patch.as_ref())?;
 
     Ok(CreateBpsReport {
         source_size: source_bytes.len() as u64,
         target_size: target_bytes.len() as u64,
-        patch_size: patch_bytes.len() as u64,
+        patch_size: patch.as_ref().len() as u64,
     })
 }
 

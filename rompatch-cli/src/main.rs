@@ -17,9 +17,6 @@ Commands:
   apply       Apply a patch to a single source ROM (BPS, IPS, xdelta3)
   batch       Apply many <SOURCE> <PATCH> pairs in parallel
   recover     Replay an in-place journal left by an interrupted --in-place run
-  create-bps  Create a BPS patch from a source and target ROM (hidden)
-  create-ips  Create an IPS patch from a source and target ROM (hidden)
-  create-xd3  Create an xdelta3 patch from a source and target ROM (hidden)
 
 Run 'rompatch <COMMAND> --help' for more information.";
 
@@ -158,63 +155,11 @@ Notes:
   - If the journal exists but its source file is gone, the original content is
     unrecoverable and rompatch says so.";
 
-const CREATE_BPS_HELP: &str = "Usage: rompatch create-bps <SOURCE> <TARGET> [-o OUTPUT]
 
-Create a BPS patch that transforms SOURCE into TARGET.
 
-Arguments:
-  <SOURCE>    Path to the source ROM
-  <TARGET>    Path to the target ROM
 
-Options:
-  -o, --output <PATH>   Output patch file path (default: <source>.bps)
-  -v, --verbose         Step-by-step log on stdout. -vv adds SHA-256 of source,
-                        target and the created patch.
-  -h, --help            Print help";
 
-const CREATE_IPS_HELP: &str = "Usage: rompatch create-ips <SOURCE> <TARGET> [-o OUTPUT]
 
-Create an IPS patch that transforms SOURCE into TARGET.
-
-Arguments:
-  <SOURCE>    Path to the source ROM
-  <TARGET>    Path to the target ROM
-
-Options:
-  -o, --output <PATH>   Output patch file path (default: <source>.ips)
-  -v, --verbose         Step-by-step log on stdout. -vv adds SHA-256 of source,
-                        target and the created patch.
-  -h, --help            Print help";
-
-const CREATE_XD3_HELP: &str = "Usage: rompatch create-xd3 <SOURCE> <TARGET> [-o OUTPUT] [-1 .. -9]
-
-Create an xdelta3 (VCDIFF) patch that transforms SOURCE into TARGET.
-
-The patch is written with xdelta3's LZMA secondary compression, which is what the
-scene's .xd3 files use and the only secondary compression rompatch can decode.
-The patch is verified by default: rompatch decodes it back with its own decoder and
-compares the result with TARGET before publishing, so a patch that would not apply
-is never written to disk.
-
-Arguments:
-  <SOURCE>    Path to the source ROM
-  <TARGET>    Path to the target ROM
-
-Options:
-  -o, --output <PATH>   Output patch file path (default: <source>.xd3)
-  -0 .. -9              Compression level (xdelta3's own scale, default -6)
-                        -0 disables string matching (the LZMA sections stay compressed)
-  --no-verify           Skip the decode-back check (faster; publishes an unverified patch)
-  -v, --verbose         Step-by-step log on stdout. -vv adds SHA-256 of source,
-                        target and the created patch, plus the VCDIFF window count.
-  -h, --help            Print help
-
-Notes:
-  - Source and target are read fully into memory, like create-bps and create-ips.
-  - An empty SOURCE produces a compression-only patch (xdelta3's no -s mode).
-  - xdelta3's own command-line tool also writes an application header naming its
-    target file; patches from rompatch do not carry one. Both forms decode the same.
-  - SOURCE is used read-only; nothing is written next to TARGET.";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -341,67 +286,9 @@ fn main() {
                         .help("Source ROM(s) to check and restore"),
                 )
                 .arg(verbose_flag_arg()),
-        )
-        .subcommand(
-            Command::new("create-bps")
-                .about("Create a BPS patch from a source and target ROM")
-                .arg(Arg::new("source").required(true).help("Path to the source ROM"))
-                .arg(Arg::new("target").required(true).help("Path to the target ROM"))
-                .arg(
-                    Arg::new("output")
-                        .short('o')
-                        .long("output")
-                        .value_name("PATH")
-                        .help("Output patch file path (default: <source>.bps)"),
-                )
-                .arg(verbose_flag_arg()),
-        )
-        .subcommand(
-            Command::new("create-ips")
-                .about("Create an IPS patch from a source and target ROM")
-                .arg(Arg::new("source").required(true).help("Path to the source ROM"))
-                .arg(Arg::new("target").required(true).help("Path to the target ROM"))
-                .arg(
-                    Arg::new("output")
-                        .short('o')
-                        .long("output")
-                        .value_name("PATH")
-                        .help("Output patch file path (default: <source>.ips)"),
-                )
-                .arg(verbose_flag_arg()),
-        )
-        .subcommand(
-            Command::new("create-xd3")
-                .about("Create an xdelta3 patch from a source and target ROM")
-                .arg(Arg::new("source").required(true).help("Path to the source ROM"))
-                .arg(Arg::new("target").required(true).help("Path to the target ROM"))
-                .arg(
-                    Arg::new("output")
-                        .short('o')
-                        .long("output")
-                        .value_name("PATH")
-                        .help("Output patch file path (default: <source>.xd3)"),
-                )
-                // NOTE: no clap `level` arg here on purpose. xdelta3 spells the level as
-                // ten distinct flags (-0 .. -9), and clap 4 supports exactly ONE short per
-                // Arg, so it cannot express that set without ten Args. The level is
-                // therefore scanned out of argv (see `extract_level`) before clap parses
-                // the rest. `-0`..`-9` do not collide with any other create-xd3 flag.
-                .arg(
-                    Arg::new("no_verify")
-                        .long("no-verify")
-                        .action(ArgAction::SetTrue)
-                        .help("Skip the decode-back verification of the created patch"),
-                )
-                .arg(verbose_flag_arg()),
         );
 
-    // xdelta3's compression level arrives as `-0`..`-9`, which clap cannot express as
-    // one flag (see the comment on the create-xd3 subcommand). Pull it out of argv
-    // first, then let clap parse everything else, so `-o`, `--no-verify` and the
-    // positional pair keep clap's normal behaviour and exit-2 messages.
-    let (argv, level) = extract_level(&args);
-    let matches = match cli.try_get_matches_from(argv) {
+    let matches = match cli.try_get_matches_from(args) {
         Ok(m) => m,
         Err(e) => e.exit(),
     };
@@ -410,9 +297,6 @@ fn main() {
         Some(("apply", m)) => cmd_apply(m),
         Some(("batch", m)) => cmd_batch(m),
         Some(("recover", m)) => cmd_recover(m),
-        Some(("create-bps", m)) => cmd_create(m, "bps"),
-        Some(("create-ips", m)) => cmd_create(m, "ips"),
-        Some(("create-xd3", m)) => cmd_create_xd3(m, level),
         _ => {
             println!("{MAIN_HELP}");
             std::process::exit(1);
@@ -1204,203 +1088,6 @@ fn cmd_recover(m: &clap::ArgMatches) {
 }
 
 // ---------------------------------------------------------------------------
-// create-bps / create-ips
-// ---------------------------------------------------------------------------
-
-fn cmd_create(m: &clap::ArgMatches, kind: &str) {
-    let source = m.get_one::<String>("source").unwrap();
-    let target = m.get_one::<String>("target").unwrap();
-    let output = m.get_one::<String>("output");
-
-    let out_path = match output {
-        Some(o) => o.clone(),
-        None => {
-            let stem = Path::new(source)
-                .file_stem()
-                .expect("no file stem")
-                .to_string_lossy();
-            format!("{stem}.{kind}")
-        }
-    };
-
-    let level = verbosity(m);
-    let headline = format!("Creating {} patch...", kind.to_uppercase());
-    println!("{}", bold(&headline));
-    println!("  Source: {source}");
-    println!("  Target: {target}");
-    println!("  Output: {out_path}\n");
-
-    step(level, "pipeline:");
-    step(level, format!("  builder:  flips ({} bytes -> {} bytes)", file_size(source), file_size(target)));
-    step(level, format!("  staged:   {out_path}"));
-
-    let result = match kind {
-        "bps" => rompatch::create_bps(Path::new(source), Path::new(target), Path::new(&out_path))
-            .map(|r| (r.source_size, r.target_size, r.patch_size)),
-        _ => rompatch::create_ips_file(Path::new(source), Path::new(target), Path::new(&out_path))
-            .map(|r| (r.source_size, r.target_size, r.patch_size)),
-    };
-
-    match result {
-        Ok((source_size, target_size, patch_size)) => {
-            println!("{}", green("✓ Patch created successfully!"));
-            println!("  Source size: {source_size} bytes");
-            println!("  Target size: {target_size} bytes");
-            println!("  Patch size:  {patch_size} bytes");
-            if target_size > 0 {
-                let ratio = patch_size as f64 / target_size as f64 * 100.0;
-                println!("  Compression: {ratio:.2}%");
-            }
-            step(level, format!("  result:    {patch_size} bytes written to {out_path}"));
-            // `-vv` for create: the hashes, because a patch is the artifact a
-            // collection will be verified against later, and the numbers the create
-            // path already knows are the cheapest ones to record at creation time.
-            detail(level, format!("source sha256  {}", file_hash(Path::new(source))));
-            detail(level, format!("target sha256  {}", file_hash(Path::new(target))));
-            detail(level, format!("patch  sha256  {}", file_hash(Path::new(&out_path))));
-            // Stated because it is true: BPS/IPS creation has no decode-back check in
-            // 4d (see DESIGN.md §Phase 4d's rejected-scope note), so a create run never proved
-            // the patch applies. The xdelta3 create says the same thing when asked to
-            // skip its own check; saying it here is the 4b rule applied uniformly.
-            println!(
-                "{}",
-                yellow("  note: this create path does not decode the patch back; rompatch has not proven it applies")
-            );
-        }
-        Err(e) => {
-            println!("{}", red(format!("✗ Error: {e}")));
-            std::process::exit(1);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// create-xd3
-// ---------------------------------------------------------------------------
-
-/// xdelta3's default compression level (what its CLI uses when no `-N` is given).
-const DEFAULT_XD3_LEVEL: u32 = 6;
-
-/// Find xdelta3's `-0`..`-9` level flag in argv and return (argv without it, level).
-///
-/// Returns the default level when no flag is present. Two rules clap would have given
-/// us for free, kept by hand:
-///   * more than one level flag is refused (exit 2) — silent "last one wins" is how a
-///     typo becomes a surprise patch, and this is the same reasoning as 4b's
-///     "--manifest + positional pairs → exit 2";
-///   * a level token outside the set is left in argv, so clap reports it as the
-///     unknown flag it is, with clap's own message.
-///
-/// Only create-xd3 looks for it: `-9` is not a flag of any other subcommand, and
-/// scanning only the create-xd3 path keeps apply/batch parsing untouched.
-fn extract_level(args: &[String]) -> (Vec<String>, u32) {
-    if args.get(1).map(|s| s.as_str()) != Some("create-xd3") {
-        return (args.to_vec(), DEFAULT_XD3_LEVEL);
-    }
-
-    let mut found: Option<u32> = None;
-    let mut out = Vec::with_capacity(args.len());
-    // No index guard is needed: args[1] is the subcommand name, and this scanner
-    // only runs for create-xd3, so args[1] can never be a level token.
-    for a in args.iter() {
-        let is_level = a.len() == 2
-            && a.starts_with('-')
-            && a.as_bytes()[1].is_ascii_digit();
-        if !is_level {
-            out.push(a.clone());
-            continue;
-        }
-        // `--help` scanning already ran (wants_help), so a level token here is real.
-        let level = (a.as_bytes()[1] - b'0') as u32;
-        if let Some(first) = found {
-            // The two-flag case: naming both is the only fix a human can act on.
-            println!(
-                "{}",
-                red(format!(
-                    "✗ Error: {a} is the second compression level flag (first was -{first}); give one level (0..=9)",
-                ))
-            );
-            std::process::exit(2);
-        }
-        found = Some(level);
-    }
-
-    (out, found.unwrap_or(DEFAULT_XD3_LEVEL))
-}
-
-fn cmd_create_xd3(m: &clap::ArgMatches, level: u32) {
-    let source = m.get_one::<String>("source").unwrap();
-    let target = m.get_one::<String>("target").unwrap();
-    let verify = !m.get_flag("no_verify");
-
-    let out_path = match m.get_one::<String>("output") {
-        Some(o) => o.clone(),
-        None => {
-            let stem = Path::new(source)
-                .file_stem()
-                .expect("no file stem")
-                .to_string_lossy();
-            format!("{stem}.xd3")
-        }
-    };
-
-    let verbose_level = verbosity(m);
-    println!("{}", bold("Creating xdelta3 patch..."));
-    println!("  Source: {source}");
-    println!("  Target: {target}");
-    println!("  Output: {out_path}");
-    println!("  Level:  -{level} (xdelta3 scale)\n");
-
-    step(verbose_level, "pipeline:");
-    step(verbose_level, format!("  encoder:  vendored xdelta3 3.2.2, LZMA secondary, level -{level}"));
-    step(
-        verbose_level,
-        format!(
-            "  verify:   {}",
-            if verify { "decode the patch back with rxdelta before publishing" } else { "SKIPPED by --no-verify" }
-        ),
-    );
-    step(verbose_level, format!("  staged:   {out_path}.part -> {out_path}"));
-
-    let opts = rompatch::XdeltaCreateOptions { level, verify };
-    let result = rompatch::create_xd3_file(
-        Path::new(source),
-        Path::new(target),
-        Path::new(&out_path),
-        &opts,
-    );
-
-    match result {
-        Ok(r) => {
-            println!("{}", green("✓ Patch created successfully!"));
-            println!("  Source size: {} bytes", r.source_size);
-            println!("  Target size: {} bytes", r.target_size);
-            println!("  Patch size:  {} bytes", r.patch_size);
-            if r.target_size > 0 {
-                let ratio = r.patch_size as f64 / r.target_size as f64 * 100.0;
-                println!("  Compression: {ratio:.2}%");
-            }
-            // Saying nothing here was the 0.1.0 / 4b bug class: a promise not kept
-            // in silence. If the decode-back check was skipped, say so.
-            if !verify {
-                println!(
-                    "{}",
-                    yellow("  note: --no-verify — the patch was published WITHOUT decoding it back; rompatch has not proven it applies")
-                );
-            }
-            step(verbose_level, format!("  result:    {out_path} ({} bytes)", r.patch_size));
-            detail(verbose_level, format!("source sha256  {}", file_hash(Path::new(source))));
-            detail(verbose_level, format!("target sha256  {}", file_hash(Path::new(target))));
-            detail(verbose_level, format!("patch  sha256  {}", file_hash(Path::new(&out_path))));
-        }
-        Err(e) => {
-            println!("{}", red(format!("✗ Error: {e}")));
-            std::process::exit(1);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // colour helpers
 // ---------------------------------------------------------------------------
 //
@@ -1497,9 +1184,6 @@ fn print_help(args: &[String]) {
         Some("apply") => println!("{APPLY_HELP}"),
         Some("batch") => println!("{BATCH_HELP}"),
         Some("recover") => println!("{RECOVER_HELP}"),
-        Some("create-bps") => println!("{CREATE_BPS_HELP}"),
-        Some("create-ips") => println!("{CREATE_IPS_HELP}"),
-        Some("create-xd3") => println!("{CREATE_XD3_HELP}"),
         _ => println!("{MAIN_HELP}"),
     }
 }

@@ -13,8 +13,9 @@ yansi = "1.0"
 rxdelta = { git = "https://github.com/Lotlab/rxdelta3", tag = "v0.2.2" }
 indicatif = "0.17"
 rayon = "1.12"
-# Phase 4c: xdelta3 *creation*. rxdelta is decode-only, so the encoder is the vendored
-# xdelta3 3.2.2 C library in its own crate (unsafe FFI + the C build stay isolated there).
+# xdelta3 encoder (vendored C library) — used by xdelta_create.rs for patch creation.
+# The CLI no longer exposes create subcommands, but the library keeps the capability
+# for tests and the future GUI.
 xdelta3-sys = { path = "xdelta3-sys" }
 
 # Integration tests in tests/ are separate crates: they link against `rompatch`

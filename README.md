@@ -2,16 +2,13 @@
 
 A delta-patching utility for retro ROMs. Rust, no runtime dependencies.
 
-Applies and creates **BPS**, **IPS** and **xdelta3** (VCDIFF) patches, with hash
+Applies **BPS**, **IPS** and **xdelta3** (VCDIFF) patches, with hash
 verification, crash-safe output, safe in-place patching and parallel batch mode.
 Built for ROM collections (Redump / No-Intro naming, patch runners), not for a single file.
 
 ```
 rompatch apply  <SOURCE> <PATCH> [-o OUT] [--format bps|ips|xdelta3|xd3] [-v|-vv]
 rompatch batch  <SOURCE> <PATCH> ... | --manifest LIST.txt [--format <fmt>] [-v]
-rompatch create-bps <SOURCE> <TARGET> [-o OUT]
-rompatch create-ips <SOURCE> <TARGET> [-o OUT]
-rompatch create-xd3 <SOURCE> <TARGET> [-o OUT] [-0 .. -9] [--no-verify]
 rompatch recover  <SOURCE> ...
 ```
 
@@ -42,8 +39,8 @@ usage error, so it exits 2 and a script can tell it apart from a broken patch).
 ## Library
 
 The engine lives in the `rompatch` crate (the CLI is a thin shell over it), so a GUI can drive
-it directly: `apply_with_options`, `apply_batch` / `apply_batch_with_progress`, `create(.., format)`,
-`resolve_format`, `recover_in_place`, `parse_manifest` / `load_manifest`. Progress bars are passed
+it directly: `apply_with_options`, `apply_batch` / `apply_batch_with_progress`, `resolve_format`,
+`recover_in_place`, `parse_manifest` / `load_manifest`. Progress bars are passed
 *into* the engine and the engine never finishes a bar it does not own.
 
 Workspace members: `rompatch` (library core), `rompatch-cli` (binary `rompatch`),

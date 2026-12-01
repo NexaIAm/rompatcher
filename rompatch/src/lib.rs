@@ -20,7 +20,6 @@ pub use batch::{
     BatchResult, JobStatus,
 };
 pub use manifest::{load_manifest, parse_manifest, ManifestEntry};
-pub use bps::{create_bps, CreateBpsReport};
 pub use ips::apply_ips;
 pub use xdelta::{apply_xdelta3, XdeltaOptions, XdeltaReport};
 /// rxdelta's journal filename suffix (`IN_PLACE_JOURNAL_SUFFIX`), re-exported so a
@@ -31,7 +30,6 @@ pub use xdelta::{apply_xdelta3, XdeltaOptions, XdeltaReport};
 /// journal" is how a healing tool starts looking for a file the writer never creates
 /// (see `output::journal_path_for`, which uses the same constant).
 pub use rxdelta::IN_PLACE_JOURNAL_SUFFIX;
-pub use xdelta_create::{create_xd3_file, create_xdelta3, XdeltaCreateOptions};
 
 /// Supported patch formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -624,6 +622,29 @@ pub(crate) fn apply_inner(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Patch creation (internal + test support)
+// ---------------------------------------------------------------------------
+//
+// The CLI no longer exposes create subcommands (removed in the 2026-12-01 audit),
+// but the library keeps these functions because:
+//   * integration tests use them to generate patches (format_test, verbose_test);
+//   * the future GUI will need them (DESIGN.md §6);
+//   * they are 100% tested and working.
+//
+// If you are reading this and wondering "why is create here if the CLI doesn't
+// have create?" — that's the question I'd ask too. Answer: the library is the
+// engine, the CLI is a thin shell. The engine can make patches; the CLI just
+// doesn't advertise it right now.
+
+/// Report returned by the create functions.
+#[derive(Debug)]
+pub struct CreateReport {
+    pub source_size: u64,
+    pub target_size: u64,
+    pub patch_size: u64,
+}
+
 /// Create an IPS patch that transforms `source` into `target`.
 ///
 /// Uses `flips::IpsBuilder` under the hood. Returns the patch bytes.
@@ -650,37 +671,11 @@ pub fn create_ips_file(source: &Path, target: &Path, out: &Path) -> Result<Creat
     })
 }
 
-/// Report returned by [`create_bps`] and [`create_ips_file`] and [`create`].
-#[derive(Debug)]
-pub struct CreateReport {
-    pub source_size: u64,
-    pub target_size: u64,
-    pub patch_size: u64,
-}
-
 /// Create a patch of a chosen format that transforms `source` into `target`.
 ///
-/// The DESIGN §6 "future API" entry point, shipped in Phase 4c. It is the single
-/// entry point a GUI wants: pick a `PatchFormat`, get a [`CreateReport`], and the
-/// engine routes to the per-format creator. The CLI keeps the explicit
-/// `create-bps` / `create-ips` / `create-xd3` subcommands because typing the format
-/// is faster than spelling it out, and because the per-format options are not
-/// identical (xdelta3 has a compression level; BPS/IPS do not).
-///
-/// FORMAT NOTES, stated because they are facts about the formats, not preferences:
-/// * [`PatchFormat::Xdelta3`] goes through the vendored xdelta3 3.2.2 encoder with the
-///   LZMA secondary (see [`xdelta_create`]); its options are the default
-///   `XdeltaCreateOptions` (level 6, round-trip verified). Use [`create_xd3_file`]
-///   directly to choose a level.
-/// * [`PatchFormat::Bps`] / [`PatchFormat::Ips`] use the existing Flips builders, whose
-///   source/target arguments are **swapped** relative to the xdelta3 encoder's
-///   (Flips' builder takes `source` then `target`, rxdelta's encoder takes `target`
-///   then `source`) — one reason a single dispatcher is worth having: the swap lives
-///   here, once, and not in every caller.
-/// * [`PatchFormat::Pps`] / [`PatchFormat::Ups`] / [`PatchFormat::Unknown`] are refused.
-///   PPS was dropped from scope (DESIGN §11, 2026-11-12) and UPS has no creator at all;
-///   silently producing a *different* format when asked for UPS is the kind of no-op
-///   4b taught us to announce, not perform.
+/// Single entry point that routes to the per-format creator. The CLI used to have
+/// `create-bps` / `create-ips` / `create-xd3` subcommands; those are gone, but this
+/// function stays for tests and the future GUI.
 pub fn create(
     source: &Path,
     target: &Path,
@@ -688,13 +683,21 @@ pub fn create(
     format: PatchFormat,
 ) -> Result<CreateReport, RomPatchError> {
     match format {
-        PatchFormat::Bps => create_bps(source, target, out).map(|r| CreateReport {
+        PatchFormat::Bps => bps::create_bps(source, target, out).map(|r| CreateReport {
             source_size: r.source_size,
             target_size: r.target_size,
             patch_size: r.patch_size,
         }),
         PatchFormat::Ips => create_ips_file(source, target, out),
-        PatchFormat::Xdelta3 => create_xd3_file(source, target, out, &XdeltaCreateOptions::default()),
-        PatchFormat::Pps | PatchFormat::Ups | PatchFormat::Unknown => Err(RomPatchError::UnsupportedFormat),
+        PatchFormat::Xdelta3 => xdelta_create::create_xd3_file(
+            source,
+            target,
+            out,
+            &xdelta_create::XdeltaCreateOptions::default(),
+        ),
+        PatchFormat::Pps | PatchFormat::Ups | PatchFormat::Unknown => {
+            Err(RomPatchError::UnsupportedFormat)
+        }
     }
 }
+

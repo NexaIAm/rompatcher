@@ -61,6 +61,26 @@ pub fn expected_source_crc(patch: &Path) -> Result<Option<u32>, RomPatchError> {
     Ok(Some(u32::from_le_bytes(tail)))
 }
 
+/// CRC32 of a file, streamed in 1 MiB chunks so large ROMs are not loaded whole.
+///
+/// This is the same CRC32 that BPS stores as its source/target checksums, so
+/// the result can be compared directly against [`expected_source_crc`].
+pub fn file_crc32(path: &Path) -> Result<u32, RomPatchError> {
+    use std::io::Read;
+
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = crc32fast::Hasher::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize())
+}
+
 /// Create a BPS patch from source and target bytes, returning the patch bytes.
 ///
 /// Uses `flips::BpsLinearBuilder` under the hood (linear patch, no delta

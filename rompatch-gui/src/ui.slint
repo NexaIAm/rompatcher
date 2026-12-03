@@ -1,0 +1,309 @@
+// rompatch GUI — main window layout.
+// Full layout: format tabs, file pickers, output path, skip-verify, log panel,
+// and a full-height info sidebar on the right.
+
+import {
+    Button,
+    CheckBox,
+    LineEdit,
+    ScrollView,
+    ProgressIndicator,
+    Palette,
+} from "std-widgets.slint";
+
+// Global bridge to Rust for file dialogs and engine calls.
+export global FileDialogApi {
+    pure callback pick-file(kind: string) -> string;
+}
+
+// Global bridge to Rust for the patch engine.
+export global PatchApi {
+    pure callback detect-format(patch-path: string) -> string;
+    pure callback file-size(path: string) -> string;
+    pure callback sha256(path: string) -> string;
+    callback inspect-rom(path: string);
+    callback inspect-patch(path: string);
+    callback apply-patch(rom: string, patch: string, output: string, verify: bool);
+}
+
+export component MainWindow inherits Window {
+    title: "rompatch — ROM Patching Tool";
+    // Resizable: a preferred size for the first open, plus a floor so the
+    // controls can't be squeezed into nonsense. No max-width/max-height, so
+    // the window can grow freely.
+    preferred-width: 1180px;
+    preferred-height: 560px;
+    min-width: 900px;
+    min-height: 480px;
+    background: Palette.background;
+
+    in-out property <string> current-format: "bps";
+    in-out property <string> rom-path: "";
+    in-out property <string> patch-path: "";
+    in-out property <string> output-path: "";
+    in-out property <bool> skip-verify: false;
+    in-out property <string> patch-info: "";
+    in-out property <string> rom-info: "";
+    in-out property <string> verdict: "";
+    in-out property <string> log-text: "";
+    in-out property <bool> log-visible: false;
+    in-out property <float> progress-value: 0.0;
+
+    // Sidebar refresh happens on the UI thread the moment a path changes,
+    // whether it was typed, picked in the dialog, or cleared.
+    changed rom-path => { PatchApi.inspect-rom(root.rom-path); }
+    changed patch-path => { PatchApi.inspect-patch(root.patch-path); }
+
+    // Outer row: left column (tabs + controls) and a sidebar that runs the
+    // full height of the window, top to bottom.
+    HorizontalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        // ── Left column: tabs, controls, log ─────────────────────────
+        VerticalLayout {
+            spacing: 8px;
+            horizontal-stretch: 1;
+            vertical-stretch: 1;
+
+            // ── Format tabs: each sized to its label, not stretched ─
+            HorizontalLayout {
+                alignment: start;
+                spacing: 4px;
+                min-height: 36px;
+                preferred-height: 36px;
+                vertical-stretch: 0;
+                // Radio-style: one shared current-format, so only one tab is ever lit.
+                Button {
+                    vertical-stretch: 0;
+                    text: "BPS";
+                    primary: root.current-format == "bps";
+                    clicked => { root.current-format = "bps"; }
+                }
+                // Radio-style: one shared current-format, so only one tab is ever lit.
+                Button {
+                    vertical-stretch: 0;
+                    text: "IPS";
+                    primary: root.current-format == "ips";
+                    clicked => { root.current-format = "ips"; }
+                }
+                // Radio-style: one shared current-format, so only one tab is ever lit.
+                Button {
+                    vertical-stretch: 0;
+                    text: "xdelta3";
+                    primary: root.current-format == "xdelta3";
+                    clicked => { root.current-format = "xdelta3"; }
+                }
+            }
+
+            // ROM picker
+            HorizontalLayout {
+                spacing: 4px;
+                min-height: 36px;
+                preferred-height: 36px;
+                vertical-stretch: 0;
+                Text {
+                    text: "ROM:";
+                    width: 60px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                rom-edit := LineEdit {
+                    text <=> root.rom-path;
+                    horizontal-stretch: 1;
+                    placeholder-text: "Select a ROM file...";
+                }
+                Button {
+                    vertical-stretch: 0;
+                    text: "Browse...";
+                    clicked => {
+                        root.rom-path = FileDialogApi.pick-file("rom");
+                    }
+                }
+            }
+
+            // Patch picker
+            HorizontalLayout {
+                spacing: 4px;
+                min-height: 36px;
+                preferred-height: 36px;
+                vertical-stretch: 0;
+                Text {
+                    text: "Patch:";
+                    width: 60px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                patch-edit := LineEdit {
+                    text <=> root.patch-path;
+                    horizontal-stretch: 1;
+                    placeholder-text: "Select a patch file...";
+                }
+                Button {
+                    vertical-stretch: 0;
+                    text: "Browse...";
+                    clicked => {
+                        root.patch-path = FileDialogApi.pick-file("patch");
+                    }
+                }
+            }
+
+            // Output path
+            HorizontalLayout {
+                spacing: 4px;
+                min-height: 36px;
+                preferred-height: 36px;
+                vertical-stretch: 0;
+                Text {
+                    text: "Output:";
+                    width: 60px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                output-edit := LineEdit {
+                    text <=> root.output-path;
+                    horizontal-stretch: 1;
+                    placeholder-text: "Auto (same folder as ROM)";
+                }
+                Button {
+                    vertical-stretch: 0;
+                    text: "Browse...";
+                    clicked => {
+                        root.output-path = FileDialogApi.pick-file("output");
+                    }
+                }
+            }
+
+            // Skip verification checkbox
+            CheckBox {
+                text: "Skip verification";
+                checked <=> root.skip-verify;
+            }
+
+            // Apply button
+            Button {
+                text: "Apply Patch";
+                min-height: 36px;
+                preferred-height: 36px;
+                vertical-stretch: 0;
+                enabled: root.rom-path != "" && root.patch-path != "";
+                clicked => {
+                    PatchApi.apply-patch(root.rom-path, root.patch-path, root.output-path, !root.skip-verify);
+                }
+            }
+
+            // Progress bar
+            ProgressIndicator {
+                min-height: 8px;
+                preferred-height: 8px;
+                vertical-stretch: 0;
+                progress <=> root.progress-value;
+            }
+
+            // Log panel toggle
+            Button {
+                text: root.log-visible ? "Hide Log" : "Show Log";
+                min-height: 36px;
+                preferred-height: 36px;
+                vertical-stretch: 0;
+                clicked => {
+                    root.log-visible = !root.log-visible;
+                }
+            }
+
+            // Spacer: only while the log is hidden. It takes the spare height, so
+            // the fixed-height rows above keep their size instead of stretching.
+            if (!root.log-visible): Rectangle {
+                vertical-stretch: 1;
+            }
+
+            // Log area (toggleable). Everything inside is laid out by layouts, and
+            // the ScrollView/Text declare no preferred width, so the log can't
+            // push a width requirement up into the window.
+            if (root.log-visible): Rectangle {
+                vertical-stretch: 1;
+                horizontal-stretch: 1;
+                background: Palette.alternate-background;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: Palette.border;
+                VerticalLayout {
+                    padding: 8px;
+                    ScrollView {
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        min-width: 0px;
+                        min-height: 0px;
+                        preferred-width: 0px;
+                        preferred-height: 0px;
+                        VerticalLayout {
+                            Text {
+                                text: root.log-text;
+                                font-family: "monospace";
+                                color: Palette.foreground;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Right: info sidebar, full height ─────────────────────────
+        Rectangle {
+            width: 360px;
+            vertical-stretch: 1;
+            background: Palette.alternate-background;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: Palette.border;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+                vertical-stretch: 1;
+
+                if (root.verdict != ""): Rectangle {
+                    background: Palette.background;
+                    border-radius: 4px;
+                    border-width: 1px;
+                    border-color: Palette.border;
+                    VerticalLayout {
+                        padding: 8px;
+                        Text {
+                            text: root.verdict;
+                            color: Palette.foreground;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                Text {
+                    text: "Patch Info";
+                    font-weight: 700;
+                    font-size: 14px;
+                    color: Palette.foreground;
+                }
+                Text {
+                    text: root.patch-info;
+                    color: Palette.foreground;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: "ROM Info";
+                    font-weight: 700;
+                    font-size: 14px;
+                    color: Palette.foreground;
+                }
+                Text {
+                    text: root.rom-info;
+                    color: Palette.foreground;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

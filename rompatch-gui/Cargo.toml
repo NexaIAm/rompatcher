@@ -1,0 +1,14 @@
+[package]
+name = "rompatch-gui"
+version = "0.1.0"
+edition = "2021"
+description = "Slint GUI frontend for rompatch"
+license = "GPL-3.0"
+
+[dependencies]
+slint = "1.19.1"
+rompatch = { path = "../rompatch" }
+rfd = "0.14"
+
+[build-dependencies]
+slint-build = "1.19.1"

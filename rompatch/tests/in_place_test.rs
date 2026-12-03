@@ -46,6 +46,7 @@ fn no_verify() -> ApplyOptions {
         expect_after: None,
         in_place: false,
         force_format: None,
+        allow_overwrite: false,
     }
 }
 
@@ -247,6 +248,7 @@ fn test_generated_xd3_in_place_is_a_real_idempotent_skip() {
         expect_after: Some(sha256_hex_from(&target_bytes)),
         in_place: true,
         force_format: None,
+        allow_overwrite: false,
     };
     let second = apply_with_options(&source, &patch, &source, &opts).expect("second apply");
     assert!(second.skipped, "a source that is already the target must skip");
@@ -287,6 +289,7 @@ fn test_in_place_expect_before_mismatch_leaves_source_untouched() {
         expect_after: Some(sha256_hex(&f.expected)),
         in_place: true,
         force_format: None,
+        allow_overwrite: false,
     };
 
     let err = apply_with_options(&f.source, &f.patch, &f.source, &opts)
@@ -320,6 +323,7 @@ fn test_in_place_expect_before_match_applies() {
         expect_after: None,
         in_place: true,
         force_format: None,
+        allow_overwrite: false,
     };
 
     let report = apply_with_options(&f.source, &f.patch, &f.source, &opts).expect("in-place apply");
@@ -349,6 +353,7 @@ fn test_in_place_expect_after_mismatch_is_reported_after_the_write() {
         expect_after: Some(sha256_hex(&f.source)), // source hash where the target's belongs
         in_place: true,
         force_format: None,
+        allow_overwrite: false,
     };
 
     let err = apply_with_options(&f.source, &f.patch, &f.source, &opts)
@@ -396,6 +401,7 @@ fn test_in_place_idempotent_skip_writes_nothing() {
         expect_after: Some(sha256_hex(&f.expected)),
         in_place: true,
         force_format: None,
+        allow_overwrite: false,
     };
 
     let before = fs::read(&already).unwrap();

@@ -152,6 +152,15 @@ pub enum RomPatchError {
         detected: &'static str,
         magic: String,
     },
+    /// The output file already exists. Found in the 2026-12-03 audit: a
+    /// successful apply used to silently replace a pre-existing target while
+    /// the docs promised "never clobbered". Now the job is refused before a
+    /// single byte is written; the caller opts in to replace it.
+    #[error(
+        "output {path} already exists; refusing to overwrite. \
+         Pass --overwrite (CLI) or set allow_overwrite (library) to replace it."
+    )]
+    ExistingOutput { path: String },
 }
 
 /// Options for [`apply_with_options`].
@@ -189,6 +198,11 @@ pub struct ApplyOptions {
     /// collection script into a wrong ROM with a green check mark, which is the
     /// failure class this project has been designed against since 0.1.0.
     pub force_format: Option<PatchFormat>,
+    /// Allow the job to **replace a pre-existing output file**. The 2026-12-03
+    /// audit turned silent clobbering into a refusal; this is the opt-in
+    /// (`--overwrite` in the CLI). `in_place` is exempt by construction — there
+    /// the output *is* the source and must exist.
+    pub allow_overwrite: bool,
 }
 
 impl Default for ApplyOptions {
@@ -200,6 +214,7 @@ impl Default for ApplyOptions {
             expect_after: None,
             in_place: false,
             force_format: None,
+            allow_overwrite: false,
         }
     }
 }
@@ -548,6 +563,18 @@ pub(crate) fn apply_inner(
     // The 4a journal policy (heal before ANY patcher reads the source) is unchanged.
     let format = resolve_format(patch, opts.force_format)?;
     let format_forced = opts.force_format.is_some();
+
+    // Collision guard (2026-12-03 audit): a successful apply used to silently
+    // replace a pre-existing output; refuse instead unless the caller opted
+    // in. Same placement rule as the --format refusal above: before the journal
+    // is healed and before any patcher opens a file, so a refusal is inert —
+    // no bytes written, no journal touched, filesystem exactly as found.
+    // `--in-place` is exempt: there the output *is* the source.
+    if !in_place && !opts.allow_overwrite && out.exists() {
+        return Err(RomPatchError::ExistingOutput {
+            path: out.display().to_string(),
+        });
+    }
 
     // Heal an interrupted in-place write before any patcher reads the source.
     let journal_recovered = heal_journal(source)?;

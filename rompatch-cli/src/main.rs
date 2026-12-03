@@ -29,9 +29,12 @@ Arguments:
   <PATCH>     Path to the patch file (.bps, .ips, .xd3)
 
 Options:
-  -o, --output <PATH>       Output file path (default: <source>.patched.<ext>)
+  -o, --output <PATH>       Output file path (default: <source>.patched.<ext>,
+                            written next to the source)
   --in-place                Patch the source file itself (no separate output).
                             Cannot be combined with -o pointing at another file.
+  --overwrite               Replace the output file if it already exists.
+                            Without it, an existing output is refused (exit 1).
   --no-verify               Skip hash verification (faster)
   --expect-before <HASH>    Expected source hash (SHA-256 hex)
   --expect-after <HASH>     Expected output hash (SHA-256 hex)
@@ -57,7 +60,12 @@ Verification notes:
 Output safety:
   - Output is staged in <output>.part and renamed into place only on success.
   - A failed or skipped apply leaves no partial or empty file behind.
+  - An output file that already exists is never replaced silently: the job is
+    refused before a single byte is written unless you pass --overwrite.
   - Patching a file onto itself is refused unless you pass --in-place.
+
+  (BPS note: the source CRC32 check cannot be skipped, not even by --no-verify.
+  A wrong-source BPS is always a hard stop in the CLI.)
 
 In-place mode (--in-place):
   xdelta3 uses a two-phase write-back: every window is decoded while the source
@@ -91,6 +99,8 @@ Options:
                           Default: each output sits next to its own source.
   --in-place              Each job rewrites its own source. Cannot be combined
                           with --output-dir. Guard it with a BEFORE hash per line.
+  --overwrite             Replace output files that already exist. Without it,
+                          a job whose output exists fails (the rest stand).
   --jobs <N>              Worker threads (default: number of CPU cores).
   --no-verify             Skip hash verification for all jobs.
   --manifest <FILE>       Read the jobs from a manifest file instead of pairs.
@@ -108,6 +118,10 @@ Notes:
   - Each output defaults to <source>.patched.<ext> next to that source.
   - Every pair is independent: one bad patch is reported as a failed job and
     does not stop the others. Nothing is left behind for a failed job.
+  - Two jobs writing the SAME output path refuse the whole run up front: they
+    would race the same <out>.part staging file. Every job needs its own output.
+  - A job whose output file already exists fails unless --overwrite is given;
+    the other jobs stand and the run exits 1.
   - With --in-place the results table shows 'in place' instead of 'applied':
     the source file is the output. A row annotated with 'recovered' means that
     source had a journal from a crashed run and was repaired before patching.
@@ -205,6 +219,12 @@ fn main() {
                         .help("Patch the source file itself instead of writing a separate output"),
                 )
                 .arg(
+                    Arg::new("overwrite")
+                        .long("overwrite")
+                        .action(ArgAction::SetTrue)
+                        .help("Replace the output file if it already exists (refused by default)"),
+                )
+                .arg(
                     Arg::new("expect_before")
                         .long("expect-before")
                         .value_name("HASH")
@@ -253,6 +273,12 @@ fn main() {
                         .long("in-place")
                         .action(ArgAction::SetTrue)
                         .help("Each job rewrites its own source instead of writing an output"),
+                )
+                .arg(
+                    Arg::new("overwrite")
+                        .long("overwrite")
+                        .action(ArgAction::SetTrue)
+                        .help("Replace output files that already exist (refused by default)"),
                 )
                 .arg(
                     Arg::new("jobs")
@@ -475,6 +501,7 @@ fn cmd_apply(m: &clap::ArgMatches) {
         expect_after: m.get_one::<String>("expect_after").cloned(),
         in_place,
         force_format,
+        allow_overwrite: m.get_flag("overwrite"),
     };
 
     // `-vv` prints the inputs before the job runs: when a job fails, the log has to
@@ -859,6 +886,7 @@ fn cmd_batch(m: &clap::ArgMatches) {
             expect_after: None,
             in_place,
             force_format,
+            allow_overwrite: m.get_flag("overwrite"),
         },
         threads,
         show_progress: !m.get_flag("no_progress"),
@@ -1188,9 +1216,22 @@ fn print_help(args: &[String]) {
     }
 }
 
-/// `<source>.patched.<ext>` — the single-file default, also used per job.
+/// `<dir>/<stem>.patched.<ext>` — the single-file default, also used per job.
+///
+/// Built from the source's FULL path, parent directory included. The 0.1.0
+/// version kept only the file stem, so the "default output" landed in the CWD
+/// while `--help` promised a sibling of the source (found in the 2026-12-03
+/// audit by running the binary from another directory).
 fn default_output_path(source: &str) -> String {
-    format!("{}.patched.{}", stem_of(source), ext_of(source))
+    let name = format!("{}.patched.{}", stem_of(source), ext_of(source));
+    match Path::new(source).parent() {
+        // `Path::new("a.rom").parent()` is `Some("")` — a bare file name gets
+        // no directory prefix, which is what a relative invocation means.
+        Some(dir) if !dir.as_os_str().is_empty() => {
+            dir.join(&name).to_string_lossy().into_owned()
+        }
+        _ => name,
+    }
 }
 
 /// Same as [`default_output_path`] but without the directory part, so the name
@@ -1249,5 +1290,36 @@ fn truncate(s: &str, max: usize) -> String {
         let mut out: String = chars[..max.saturating_sub(1)].iter().collect();
         out.push('…');
         out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// unit tests — the default output path is a documented guarantee now
+// (apply --help says "next to the source"), so it gets pinned. The 0.1.0
+// version wrote the output into the CWD instead (2026-12-03 audit).
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_output_sits_next_to_the_source() {
+        assert_eq!(default_output_path("/tmp/x/rom.bin"), "/tmp/x/rom.patched.bin");
+        assert_eq!(default_output_path("rom.bin"), "rom.patched.bin");
+        assert_eq!(default_output_path("./rom.bin"), "./rom.patched.bin");
+        assert_eq!(default_output_path("/rom.iso"), "/rom.patched.iso");
+        assert_eq!(
+            default_output_path("/a/b/c/game.sfc"),
+            "/a/b/c/game.patched.sfc"
+        );
+    }
+
+    #[test]
+    fn default_output_name_carries_no_directory() {
+        // Used for --output-dir: the directory comes from the flag, so the
+        // per-source name must stay bare.
+        assert_eq!(default_output_name("/tmp/x/rom.bin"), "rom.patched.bin");
+        assert_eq!(default_output_name("rom.bin"), "rom.patched.bin");
+        assert_eq!(default_output_name("./a.rom"), "a.patched.rom");
     }
 }

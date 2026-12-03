@@ -9,7 +9,7 @@ license = "GPL-3.0"
 flips = "0.2.1"
 crc32fast = "1.4"
 thiserror = "1.0"
-yansi = "1.0"
+# (yansi removed 2026-12-03: the lib never used it — colour is the CLI's job.)
 rxdelta = { git = "https://github.com/Lotlab/rxdelta3", tag = "v0.2.2" }
 indicatif = "0.17"
 rayon = "1.12"

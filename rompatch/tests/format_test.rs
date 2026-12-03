@@ -38,6 +38,7 @@ fn forced(f: PatchFormat) -> ApplyOptions {
         expect_after: None,
         in_place: false,
         force_format: Some(f),
+        allow_overwrite: false,
     }
 }
 

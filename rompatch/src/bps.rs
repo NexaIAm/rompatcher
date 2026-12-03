@@ -8,6 +8,14 @@ use crate::RomPatchError;
 ///
 /// Uses `flips::BpsPatch` under the hood. We verify the source CRC32
 /// ourselves (Flips doesn't by default).
+///
+/// NOTE on "Apply Anyway" (2026-12-03 research): there is deliberately NO
+/// option to waive this check, because it would not help. Even a caller that
+/// rewrites the patch footer to match a wrong source (see
+/// `test_bps_decoder_floor_refuses_a_forged_footer`) still gets
+/// `Flips(NotThis)`: the flips C core validates the **output** CRC after
+/// decoding, and the safe Rust wrapper hardcodes `accept_wrong_input = false`.
+/// A waiver flag would only downgrade the error message, so it does not exist.
 pub fn apply_bps(source: &Path, patch: &Path) -> Result<Vec<u8>, RomPatchError> {
     let patch_bytes = std::fs::read(patch)?;
     let source_bytes = std::fs::read(source)?;
@@ -30,6 +38,27 @@ pub fn apply_bps(source: &Path, patch: &Path) -> Result<Vec<u8>, RomPatchError> 
     let output = patch.apply(&source_bytes)?;
 
     Ok(output.as_ref().to_vec())
+}
+
+/// The source CRC32 a BPS patch's footer promises; `Ok(None)` when the file is
+/// too short to carry a footer.
+///
+/// Read-only pre-flight for the GUI's ✅/⚠️ verdict: it reads exactly the bytes
+/// [`apply_bps`] checks, so a verdict shown *before* Apply can never disagree
+/// with the apply-time decision. Only the 4 footer bytes are read — no need to
+/// pull a whole multi-megabyte patch into RAM to know what it expects.
+pub fn expected_source_crc(patch: &Path) -> Result<Option<u32>, RomPatchError> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut f = std::fs::File::open(patch)?;
+    let len = f.metadata()?.len();
+    if len < 12 {
+        return Ok(None);
+    }
+    f.seek(SeekFrom::Start(len - 12))?;
+    let mut tail = [0u8; 4];
+    f.read_exact(&mut tail)?;
+    Ok(Some(u32::from_le_bytes(tail)))
 }
 
 /// Create a BPS patch from source and target bytes, returning the patch bytes.

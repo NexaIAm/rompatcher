@@ -7,10 +7,13 @@ verification, crash-safe output, safe in-place patching and parallel batch mode.
 Built for ROM collections (Redump / No-Intro naming, patch runners), not for a single file.
 
 ```
-rompatch apply  <SOURCE> <PATCH> [-o OUT] [--format bps|ips|xdelta3|xd3] [-v|-vv]
-rompatch batch  <SOURCE> <PATCH> ... | --manifest LIST.txt [--format <fmt>] [-v]
+rompatch apply  <SOURCE> <PATCH> [-o OUT] [--in-place] [--overwrite] [--format bps|ips|xdelta3|xd3] [-v|-vv]
+rompatch batch  <SOURCE> <PATCH> ... | --manifest LIST.txt [--overwrite] [--format <fmt>] [-v]
 rompatch recover  <SOURCE> ...
 ```
+
+The default output sits **next to the source** as `<source>.patched.<ext>`; an output that
+already exists is refused unless `--overwrite` is passed.
 
 Run `rompatch <subcommand> --help` for the full flag list. Exit codes: **0** success ·
 **1** a job/patch failed · **2** bad usage (`--format` contradicting the magic bytes is a
@@ -18,8 +21,12 @@ usage error, so it exits 2 and a script can tell it apart from a broken patch).
 
 ## What it guarantees
 
-* **Nothing half-written.** Bytes go to `<output>.part`, then `fsync` + atomic `rename()`.
-  A failed or skipped job leaves **no file at all**, and an existing output is never clobbered.
+* **Nothing half-written, nothing silently replaced.** Bytes go to `<output>.part`, then
+  `fsync` + atomic `rename()`. A failed or skipped job leaves **no file at all**. An output
+  that already exists is **refused** before a single byte is written unless you pass
+  `--overwrite` — and even with it, a job that fails mid-stream rolls back and the
+  pre-existing file survives byte-for-byte. Two batch jobs writing the same output refuse
+  the whole run up front (they would race the same `.part` staging file).
 * **In-place is journalled.** `--in-place` on xdelta3 uses a rollback journal
   (`<source>.xdelta-journal.tmp`) and **keeps the inode**, so hard links see the patched bytes.
   BPS/IPS in-place goes through a staged rename (inode is **replaced** — hard links keep the old
@@ -40,8 +47,9 @@ usage error, so it exits 2 and a script can tell it apart from a broken patch).
 
 The engine lives in the `rompatch` crate (the CLI is a thin shell over it), so a GUI can drive
 it directly: `apply_with_options`, `apply_batch` / `apply_batch_with_progress`, `resolve_format`,
-`recover_in_place`, `parse_manifest` / `load_manifest`. Progress bars are passed
-*into* the engine and the engine never finishes a bar it does not own.
+`recover_in_place`, `parse_manifest` / `load_manifest`, and `bps::expected_source_crc` (read-only
+pre-flight: the source CRC32 a BPS patch's footer promises, for a ✅/⚠️ verdict before Apply).
+Progress bars are passed *into* the engine and the engine never finishes a bar it does not own.
 
 Workspace members: `rompatch` (library core), `rompatch-cli` (binary `rompatch`),
 `rompatch/xdelta3-sys` (vendored **xdelta3 3.2.2 C** encoder — the FFI and the C build stay

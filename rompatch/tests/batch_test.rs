@@ -473,7 +473,11 @@ fn test_batch_is_faster_than_sequential_when_parallel_possible() {
         .collect();
 
     let seq_opts = quiet_opts(1);
-    let par_opts = quiet_opts(8);
+    // The parallel run writes the SAME outputs the sequential run just
+    // published: this test measures worker scaling, not the collision policy
+    // (which has its own tests), so it opts in overwriting explicitly.
+    let mut par_opts = quiet_opts(8);
+    par_opts.apply.allow_overwrite = true;
 
     let seq = apply_batch(&jobs, &seq_opts).expect("sequential batch");
     let par = apply_batch(&jobs, &par_opts).expect("parallel batch");
@@ -597,6 +601,83 @@ fn test_caller_owned_bar_is_not_finished_by_the_engine() {
         "engine should have told the bar how much work there is"
     );
     assert_eq!(bar.position(), f.expected_bytes.len() as u64, "bar must reflect real bytes");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 2026-12-03 audit: collision policy in batch runs. A pre-existing output
+// fails ONE job (the rest stand); duplicate outputs refuse the WHOLE run, as
+// two jobs would race the same `<out>.part` staging file.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_batch_refuses_duplicate_outputs() {
+    let dir = temp_dir("batch_dup_out");
+    let f1 = fixture(&dir, "one", 64 * 1024, 11, "-ELEVEN");
+    let f2 = fixture(&dir, "two", 64 * 1024, 12, "-TWELVE");
+    let shared = dir.join("shared.patched.bin");
+    let jobs = vec![
+        BatchJob::new(&f1.source, &f1.patch, &shared),
+        BatchJob::new(&f2.source, &f2.patch, &shared),
+    ];
+
+    let err = apply_batch(&jobs, &quiet_opts(2))
+        .expect_err("duplicate outputs must refuse the whole run");
+    match &err {
+        rompatch::RomPatchError::Batch(msg) => {
+            assert!(msg.contains("duplicate output"), "got: {msg}")
+        }
+        other => panic!("expected Batch(duplicate output), got {other:?}"),
+    }
+    // Refused up front: nothing was written, not even a staging file.
+    assert_absent(&shared);
+    assert_absent(&staged_name(&shared));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_batch_existing_output_fails_one_job_and_the_rest_stand() {
+    let dir = temp_dir("batch_collision");
+    let f1 = fixture(&dir, "one", 64 * 1024, 13, "-THIRTEEN");
+    let f2 = fixture(&dir, "two", 64 * 1024, 14, "-FOURTEEN");
+
+    // Job 1's output already exists (a previous run's result on disk).
+    let out1 = dir.join("one.patched.bin");
+    fs::write(&out1, b"OLD RUN OUTPUT").unwrap();
+    let out2 = dir.join("two.patched.bin");
+
+    let jobs = vec![
+        BatchJob::new(&f1.source, &f1.patch, &out1),
+        BatchJob::new(&f2.source, &f2.patch, &out2),
+    ];
+    let report = apply_batch(&jobs, &quiet_opts(2)).expect("batch runs; one job fails");
+
+    assert_eq!(report.failed(), 1, "the colliding job fails");
+    assert_eq!(report.applied(), 1, "the other job stands");
+    // The failed job's pre-existing file is untouched...
+    assert_eq!(fs::read(&out1).unwrap(), b"OLD RUN OUTPUT");
+    // ...and the standing job's output is real.
+    assert_bytes_eq(&fs::read(&out2).unwrap(), &f2.expected_bytes, "job 2 output");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_batch_overwrite_applies_over_existing_outputs() {
+    let dir = temp_dir("batch_overwrite");
+    let f = fixture(&dir, "game", 64 * 1024, 15, "-FIFTEEN");
+    let out = dir.join("game.patched.bin");
+    fs::write(&out, b"OLD RUN OUTPUT").unwrap();
+
+    let jobs = vec![BatchJob::new(&f.source, &f.patch, &out)];
+    let mut opts = quiet_opts(2);
+    opts.apply.allow_overwrite = true;
+    let report = apply_batch(&jobs, &opts).expect("batch with --overwrite");
+
+    assert_eq!(report.applied(), 1);
+    assert_bytes_eq(&fs::read(&out).unwrap(), &f.expected_bytes, "overwritten output");
 
     let _ = fs::remove_dir_all(&dir);
 }

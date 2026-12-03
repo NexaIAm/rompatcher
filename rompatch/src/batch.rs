@@ -263,6 +263,23 @@ fn apply_batch_inner(
 ) -> Result<BatchReport, RomPatchError> {
     let started = Instant::now();
 
+    // ---- duplicate-output guard (2026-12-03 audit) ----
+    // Two jobs writing the same output would share one `<out>.part` staging
+    // file and race the final rename — the loser's bytes get published under a
+    // green check mark, and the last rename wins regardless of which job was
+    // right. Refuse the whole run up front instead: `allow_overwrite` is about
+    // replacing a file that already exists *before* the run, not about sibling
+    // jobs fighting over one path.
+    let mut seen_outputs = std::collections::HashSet::new();
+    for job in jobs {
+        if !seen_outputs.insert(job.output.clone()) {
+            return Err(RomPatchError::Batch(format!(
+                "duplicate output path {} — every job needs its own output",
+                job.output.display()
+            )));
+        }
+    }
+
     // ---- progress bars: created up front, in input order (see module docs) ----
     mp.set_alignment(MultiProgressAlignment::Top);
 

@@ -37,6 +37,7 @@ fn no_verify() -> ApplyOptions {
         expect_after: None,
         in_place: false,
         force_format: None,
+        allow_overwrite: false,
     }
 }
 
@@ -87,7 +88,15 @@ fn test_failed_run_does_not_clobber_existing_output() {
     let bad = dir.join("bad.xd3");
     fs::write(&bad, &bad_patch).unwrap();
 
-    let err = apply_with_options(&f.source, &bad, &out, &no_verify())
+    // Grant overwrite so the job runs into the mid-stream failure it exists
+    // to exercise (the collision guard would otherwise refuse for the decoy's
+    // sake). That makes the assertion below stronger: even with overwrite
+    // granted, a FAILED run must not touch the pre-existing file.
+    let opts = ApplyOptions {
+        allow_overwrite: true,
+        ..no_verify()
+    };
+    let err = apply_with_options(&f.source, &bad, &out, &opts)
         .expect_err("mid-stream failure must be reported");
     assert!(
         matches!(err, RomPatchError::Xdelta(_)),
@@ -431,6 +440,70 @@ fn test_no_verify_skips_hash_checking() {
         .expect_err("wrong --expect-after must be caught");
     assert!(matches!(err, RomPatchError::Xdelta(_)), "got {err:?}");
     assert_absent(&out2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 2026-12-03 audit, defect: a successful apply silently replaced a pre-existing
+// output. The collision policy is now refuse-unless-opted-in, and the refusal
+// is inert (no bytes written, no staging file left, target untouched).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_existing_output_is_refused_and_left_untouched() {
+    let dir = temp_dir("collision_refused");
+    let f = fixture(&dir, "game", 64 * 1024, 7, "-REFUSED");
+
+    let out = dir.join("out.bin");
+    fs::write(&out, b"DECOY: pre-existing, precious bytes").unwrap();
+
+    let err = apply_with_options(&f.source, &f.patch, &out, &no_verify())
+        .expect_err("a pre-existing output must refuse the job");
+    assert!(matches!(err, RomPatchError::ExistingOutput { .. }), "got {err:?}");
+
+    // The refusal is inert: the decoy survives untouched, no staging file left.
+    assert_eq!(fs::read(&out).unwrap(), b"DECOY: pre-existing, precious bytes");
+    assert_absent(&staged_name(&out));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_overwrite_opt_in_replaces_existing() {
+    let dir = temp_dir("collision_overwrite");
+    let f = fixture(&dir, "game", 64 * 1024, 8, "-OVERWRITTEN");
+
+    let out = dir.join("out.bin");
+    fs::write(&out, b"DECOY").unwrap();
+
+    let opts = ApplyOptions {
+        allow_overwrite: true,
+        ..no_verify()
+    };
+    let report = apply_with_options(&f.source, &f.patch, &out, &opts)
+        .expect("opted-in overwrite must apply");
+    assert!(!report.skipped);
+    assert_bytes_eq(&fs::read(&out).unwrap(), &f.expected_bytes, "overwritten output");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `--in-place` writes over the source, which exists by definition; the
+/// collision guard must never refuse it.
+#[test]
+fn test_in_place_is_exempt_from_the_collision_guard() {
+    let dir = temp_dir("collision_in_place_exempt");
+    let f = fixture(&dir, "game", 64 * 1024, 9, "-INPLACE");
+
+    let opts = ApplyOptions {
+        in_place: true,
+        ..no_verify()
+    };
+    let report = apply_with_options(&f.source, &f.patch, &f.source, &opts)
+        .expect("in-place apply must not be refused as a collision");
+    assert!(report.in_place);
+    assert_bytes_eq(&fs::read(&f.source).unwrap(), &f.expected_bytes, "in-place output");
 
     let _ = fs::remove_dir_all(&dir);
 }

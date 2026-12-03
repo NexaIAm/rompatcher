@@ -223,7 +223,14 @@ fn test_bps_expect_after_mismatch_leaves_no_output() {
     fs::write(&job.output, b"a good ROM that must survive").unwrap();
 
     job.expect_after = Some("ab".repeat(32)); // a valid 64-hex hash of nothing real
-    let report = apply_batch(&[job.clone()], &base_opts(1)).expect("batch");
+    // The decoy output is the point of this test, and the collision guard
+    // would refuse the job for its sake alone. Grant overwrite so the job
+    // runs into the hash check it exists to exercise — which also makes the
+    // assertion below STRONGER: even with overwrite granted, a failed job
+    // must not touch the pre-existing file.
+    let mut opts = base_opts(1);
+    opts.apply.allow_overwrite = true;
+    let report = apply_batch(&[job.clone()], &opts).expect("batch");
 
     assert_eq!(report.failed(), 1);
     let err = report.results[0].error.as_ref().expect("error recorded");

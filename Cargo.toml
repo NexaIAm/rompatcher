@@ -2,5 +2,5 @@
 # xdelta3-sys is the vendored xdelta3 3.2.2 C encoder (Phase 4c). It lives in its own
 # crate on purpose: the unsafe FFI and the C build stay isolated from the crate the
 # future GUI links against (DESIGN.md 4c decision 3).
-members = ["rompatch", "rompatch-cli", "rompatch/xdelta3-sys"]
+members = ["rompatch", "rompatch-cli", "rompatch/xdelta3-sys", "rompatch-gui"]
 resolver = "2"

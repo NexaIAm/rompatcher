@@ -48,6 +48,9 @@ export component MainWindow inherits Window {
     in-out property <string> log-text: "";
     in-out property <bool> log-visible: false;
     in-out property <float> progress-value: 0.0;
+    // True while an apply job runs on the worker thread: disables Apply and
+    // animates the progress bar (the engine does not report progress yet).
+    in-out property <bool> busy: false;
 
     // Sidebar refresh happens on the UI thread the moment a path changes,
     // whether it was typed, picked in the dialog, or cleared.
@@ -182,11 +185,11 @@ export component MainWindow inherits Window {
 
             // Apply button
             Button {
-                text: "Apply Patch";
+                text: root.busy ? "Patching..." : "Apply Patch";
                 min-height: 36px;
                 preferred-height: 36px;
                 vertical-stretch: 0;
-                enabled: root.rom-path != "" && root.patch-path != "";
+                enabled: !root.busy && root.rom-path != "" && root.patch-path != "";
                 clicked => {
                     PatchApi.apply-patch(root.rom-path, root.patch-path, root.output-path, !root.skip-verify);
                 }
@@ -198,6 +201,7 @@ export component MainWindow inherits Window {
                 preferred-height: 8px;
                 vertical-stretch: 0;
                 progress <=> root.progress-value;
+                indeterminate: root.busy;
             }
 
             // Log panel toggle

@@ -7,7 +7,7 @@ use slint::PlatformError;
 use slint::SharedString;
 use std::path::Path;
 use rompatch::{ApplyOptions, detect_format};
-use std::time::SystemTime;
+use std::time::Instant;
 
 slint::include_modules!();
 
@@ -31,12 +31,6 @@ fn human_bytes(bytes: u64) -> String {
 /// Compute SHA-256 of a file using the rompatch library.
 fn sha256_file(path: &Path) -> Result<String, String> {
     rompatch::xdelta::hash_file(path).map_err(|e| e.to_string())
-}
-
-/// Check if the error is a hash mismatch.
-fn is_hash_mismatch(error: &rompatch::RomPatchError) -> bool {
-    matches!(error, rompatch::RomPatchError::HashMismatch { .. }) ||
-    matches!(error, rompatch::RomPatchError::Xdelta(rompatch::xdelta::XdeltaError::FileChecksumMismatch { .. }))
 }
 
 /// Extract the expected and actual hashes from a hash mismatch error.
@@ -147,6 +141,144 @@ fn spawn_sidebar_update(weak: slint::Weak<MainWindow>, path: String, is_rom: boo
     });
 }
 
+/// Append a log line from a worker thread.
+fn post_log(weak: &slint::Weak<MainWindow>, msg: impl Into<String>) {
+    let msg = msg.into();
+    let weak = weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(window) = weak.upgrade() {
+            log_line(&window, msg);
+        }
+    });
+}
+
+/// Mark the job finished from a worker thread.
+fn post_done(weak: &slint::Weak<MainWindow>, success: bool) {
+    let weak = weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(window) = weak.upgrade() {
+            window.set_busy(false);
+            window.set_progress_value(if success { 1.0 } else { 0.0 });
+        }
+    });
+}
+
+fn file_size_text(path: &str) -> String {
+    std::fs::metadata(Path::new(path))
+        .map(|m| human_bytes(m.len()))
+        .unwrap_or_else(|_| "N/A".to_string())
+}
+
+/// Where the patched file goes: `<stem> (patched).<ext>` next to the ROM, or
+/// inside the chosen folder, or the typed file path as-is.
+fn resolve_output_path(rom: &str, output: &str) -> String {
+    let rom_path = Path::new(rom);
+    let default_name = || {
+        let stem = rom_path.file_stem().unwrap_or_default().to_string_lossy();
+        let ext = rom_path.extension().unwrap_or_default().to_string_lossy();
+        format!("{} (patched).{}", stem, ext)
+    };
+    if output.is_empty() {
+        let dir = rom_path.parent().unwrap_or_else(|| Path::new("."));
+        dir.join(default_name()).to_string_lossy().to_string()
+    } else if Path::new(output).is_dir() {
+        Path::new(output).join(default_name()).to_string_lossy().to_string()
+    } else {
+        output.to_string()
+    }
+}
+
+/// The whole apply job, run on a worker thread. Never touches the window
+/// directly: every UI change goes through `post_log` / `post_done`.
+fn run_apply_job(
+    weak: slint::Weak<MainWindow>,
+    rom: String,
+    patch: String,
+    out_path: String,
+    opts: ApplyOptions,
+) {
+    let (rom_p, patch_p, out_p) = (Path::new(&rom), Path::new(&patch), Path::new(&out_path));
+    let start = Instant::now();
+
+    match rompatch::apply_with_options(rom_p, patch_p, out_p, &opts) {
+        Ok(report) => {
+            post_log(&weak, format!(
+                "✅ Patch applied successfully!\n\n\
+                 Format: {}\n\
+                 Output: {} ({} bytes)\n\
+                 Time: {} ms\n\
+                 Verified: {}\n\
+                 In-place: {}",
+                report.format.name(),
+                out_path,
+                report.output_size,
+                start.elapsed().as_millis(),
+                report.source_verified,
+                report.in_place,
+            ));
+            post_done(&weak, true);
+        }
+        Err(e) => {
+            post_log(&weak, format!("❌ Error: {}", e));
+            let Some((phase, expected, actual)) = extract_hash_mismatch(&e) else {
+                post_done(&weak, false);
+                return;
+            };
+
+            let message = format!(
+                "⚠️  ROM Hash Mismatch\n\n\
+                 The {} hash doesn't match the patch's expected hash.\n\n\
+                 Expected: {}\n\
+                 Actual:   {}\n\n\
+                 This often happens when:\n\
+                 • The ROM is already patched\n\
+                 • The patch was made for a different region\n\
+                 • The ROM is from a different source\n\n\
+                 Apply the patch anyway?",
+                phase, expected, actual
+            );
+            post_log(&weak, message.clone());
+
+            // Shown from this worker thread on purpose: rfd's Linux backend
+            // (xdg-portal, falling back to zenity) blocks only the caller, so
+            // the window keeps repainting while the question is open.
+            let response = rfd::MessageDialog::new()
+                .set_title("ROM Hash Mismatch")
+                .set_description(&message)
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if response != rfd::MessageDialogResult::Yes {
+                post_log(&weak, "❌ Patch application cancelled.");
+                post_done(&weak, false);
+                return;
+            }
+
+            post_log(&weak, "🔓 Verification skipped — applying patch anyway...");
+            let retry_opts = ApplyOptions { verify: false, expect_before: None, ..opts };
+            let retry_start = Instant::now();
+            match rompatch::apply_with_options(rom_p, patch_p, out_p, &retry_opts) {
+                Ok(report) => {
+                    post_log(&weak, format!(
+                        "✅ Patch applied (verification skipped)!\n\n\
+                         Format: {}\n\
+                         Output: {} ({} bytes)\n\
+                         Time: {} ms",
+                        report.format.name(),
+                        out_path,
+                        report.output_size,
+                        retry_start.elapsed().as_millis(),
+                    ));
+                    post_done(&weak, true);
+                }
+                Err(e) => {
+                    post_log(&weak, format!("❌ Error: {}", e));
+                    post_done(&weak, false);
+                }
+            }
+        }
+    }
+}
+
 fn main() -> Result<(), PlatformError> {
     let window = MainWindow::new()?;
 
@@ -249,209 +381,52 @@ fn main() -> Result<(), PlatformError> {
     });
 
     // ── Apply patch API ──────────────────────────────────────────────
+    //
+    // The handler runs on the UI thread, so it only does cheap work: resolve
+    // the output path, reset the panel, flip `busy`, and hand the job to a
+    // worker thread. Everything slow (patching, the mismatch dialog, the
+    // retry) happens on that worker; log lines and the final state come back
+    // through `invoke_from_event_loop`, so the window keeps repainting.
     window.global::<PatchApi>().on_apply_patch({
         let weak_window = window.as_weak();
         move |rom: SharedString, patch: SharedString, output: SharedString, verify: bool| {
-            let window = match weak_window.upgrade() {
-                Some(w) => w,
-                None => return,
-            };
+            let Some(window) = weak_window.upgrade() else { return };
+            if window.get_busy() {
+                return; // one job at a time
+            }
 
             let rom = rom.to_string();
             let patch = patch.to_string();
-            let output = output.to_string();
+            let out_path = resolve_output_path(&rom, &output);
 
-            // Default output: same folder as ROM, with "(patched)" in the name
-            // If a folder is selected, use that folder + default filename
-            let out_path = if output.is_empty() {
-                let rom_path = Path::new(&rom);
-                let stem = rom_path.file_stem().unwrap_or_default().to_string_lossy();
-                let ext = rom_path.extension().unwrap_or_default().to_string_lossy();
-                let dir = rom_path.parent().unwrap_or_else(|| Path::new("."));
-                dir.join(format!("{} (patched).{}", stem, ext)).to_string_lossy().to_string()
-            } else {
-                // Check if the output is a folder or a file
-                let output_path = Path::new(&output);
-                if output_path.is_dir() {
-                    // It's a folder, so join with the default filename
-                    let rom_path = Path::new(&rom);
-                    let stem = rom_path.file_stem().unwrap_or_default().to_string_lossy();
-                    let ext = rom_path.extension().unwrap_or_default().to_string_lossy();
-                    output_path.join(format!("{} (patched).{}", stem, ext)).to_string_lossy().to_string()
-                } else {
-                    // It's a file path, use as-is
-                    output.clone()
-                }
-            };
-
-            // Reset log and progress
             window.set_log_text(String::new().into());
             window.set_progress_value(0.0);
+            window.set_busy(true);
 
-            // Compute the source hash so the library can verify it matches the patch
-            let source_hash = if verify {
-                sha256_file(Path::new(&rom)).unwrap_or_default()
-            } else {
-                String::new()
-            };
+            log_line(&window, if verify { "🔍 Verification enabled" } else { "⚡ Verification disabled" });
+            log_line(&window, format!("   ROM:    {} ({})", rom, file_size_text(&rom)));
+            log_line(&window, format!("   Patch:  {} ({})", patch, file_size_text(&patch)));
+            log_line(&window, format!("   Output: {}", out_path));
+            log_line(&window, "⏳ Patching...");
 
+            // No `expect_before`: the old code set it to the SHA-256 of the ROM
+            // it had just hashed, so it always matched and only cost a full
+            // read of the ROM on the UI thread. The real source check is the
+            // format's own (BPS footer CRC, VCDIFF checksums).
             let opts = ApplyOptions {
                 verify,
                 idempotent_skip: false,
-                expect_before: if verify { Some(source_hash) } else { None },
+                expect_before: None,
                 expect_after: None,
                 in_place: false,
                 force_format: None,
                 allow_overwrite: false,
             };
-            
-            // Log the verification status
-            if verify {
-                log_line(&window, "🔍 Verification enabled");
-            } else {
-                log_line(&window, "⚡ Verification disabled");
-            }
 
-            log_line(&window, "📄 Reading patch file...");
-            log_line(&window, format!("   ROM:  {} ({} bytes)", rom, human_bytes(std::fs::metadata(Path::new(&rom)).map(|m| m.len()).unwrap_or(0))));
-            log_line(&window, format!("   Patch: {} ({} bytes)", patch, human_bytes(std::fs::metadata(Path::new(&patch)).map(|m| m.len()).unwrap_or(0))));
-            log_line(&window, format!("   Output: {}", out_path));
-
-            let start = SystemTime::now();
-            
-            // Run the apply in a background thread so the UI stays responsive
-            let rom_path = Path::new(&rom).to_path_buf();
-            let patch_path = Path::new(&patch).to_path_buf();
-            let out_path_buf = Path::new(&out_path).to_path_buf();
-            
-            // Clone opts so we can use it again if the user chooses to apply anyway
-            let opts_clone = opts.clone();
-            
-            // Use a channel to signal completion
-            let (tx, rx) = std::sync::mpsc::channel();
-            
+            let weak = window.as_weak();
             std::thread::spawn(move || {
-                let result = rompatch::apply_with_options(&rom_path, &patch_path, &out_path_buf, &opts_clone);
-                let _ = tx.send(result);
+                run_apply_job(weak, rom, patch, out_path, opts);
             });
-
-            // Poll for completion and update progress
-            let mut last_log_time = SystemTime::now();
-            loop {
-                // Check if the apply is done
-                if let Ok(result) = rx.try_recv() {
-                    let elapsed = start.elapsed().map(|d| d.as_millis()).unwrap_or(0);
-                    
-                    match result {
-                        Ok(report) => {
-                            log_line(&window, format!(
-                                "✅ Patch applied successfully!\n\n\
-                                 Format: {}\n\
-                                 Output: {} ({} bytes)\n\
-                                 Time: {} ms\n\
-                                 Verified: {}\n\
-                                 In-place: {}",
-                                report.format.name(),
-                                out_path,
-                                report.output_size,
-                                elapsed,
-                                report.source_verified,
-                                report.in_place,
-                            ));
-                            window.set_progress_value(1.0);
-                        }
-                        Err(e) => {
-                            log_line(&window, format!("❌ Error: {}", e));
-                            
-                            // Check if it's a hash mismatch error and show a dialog
-                            if is_hash_mismatch(&e) {
-                                if let Some((phase, expected, actual)) = extract_hash_mismatch(&e) {
-                                    let message = format!(
-                                        "⚠️  ROM Hash Mismatch\n\n\
-                                         The {} hash doesn't match the patch's expected hash.\n\n\
-                                         Expected: {}\n\
-                                         Actual:   {}\n\n\
-                                         This often happens when:\n\
-                                         • The ROM is already patched\n\
-                                         • The patch was made for a different region\n\
-                                         • The ROM is from a different source\n\n\
-                                         What do you want to do?",
-                                        phase, expected, actual
-                                    );
-                                    
-                                    log_line(&window, &message);
-                                    
-                                    let title = "ROM Hash Mismatch".to_string();
-                                    let response = rfd::MessageDialog::new()
-                                        .set_title(&title)
-                                        .set_description(&message)
-                                        .set_buttons(rfd::MessageButtons::YesNo)
-                                        .show();
-                                    
-                                    match response {
-                                        rfd::MessageDialogResult::Yes => {
-                                            log_line(&window, "🔓 Verification skipped — applying patch anyway...");
-                                            
-                                            let opts_no_verify = ApplyOptions {
-                                                verify: false,
-                                                expect_before: None,
-                                                ..opts.clone()
-                                            };
-                                            
-                                            let result = rompatch::apply_with_options(
-                                                Path::new(&rom),
-                                                Path::new(&patch),
-                                                Path::new(&out_path),
-                                                &opts_no_verify,
-                                            );
-                                            
-                                            match result {
-                                                Ok(report) => {
-                                                    log_line(&window, format!(
-                                                        "✅ Patch applied (verification skipped)!\n\n\
-                                                         Format: {}\n\
-                                                         Output: {} ({} bytes)\n\
-                                                         Time: {} ms",
-                                                        report.format.name(),
-                                                        out_path,
-                                                        report.output_size,
-                                                        report.elapsed_ms,
-                                                    ));
-                                                    window.set_progress_value(1.0);
-                                                }
-                                                Err(e) => {
-                                                    log_line(&window, format!("❌ Error: {}", e));
-                                                }
-                                            }
-                                        }
-                                        rfd::MessageDialogResult::No => {
-                                            log_line(&window, "❌ Patch application cancelled by user.");
-                                        }
-                                        _ => {
-                                            log_line(&window, "❌ Patch application cancelled.");
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    break;
-                }
-                
-                // Still running — update progress bar with a spinner effect
-                let elapsed = start.elapsed().map(|d| d.as_millis()).unwrap_or(0) as f32;
-                let progress = (elapsed % 1000.0) / 1000.0; // 0.0 to 1.0, cycles every second
-                window.set_progress_value(progress);
-                
-                // Log elapsed time every 500ms
-                if last_log_time.elapsed().map(|d| d.as_millis()).unwrap_or(0) > 500 {
-                    log_line(&window, format!("   ... patching ({} ms)", elapsed));
-                    last_log_time = SystemTime::now();
-                }
-                
-                // Small sleep to avoid busy-waiting
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
         }
     });
 

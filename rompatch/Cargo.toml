@@ -17,11 +17,14 @@ rayon = "1.12"
 # The CLI no longer exposes create subcommands, but the library keeps the capability
 # for tests and the future GUI.
 xdelta3-sys = { path = "xdelta3-sys" }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64"] }
 
 # Integration tests in tests/ are separate crates: they link against `rompatch`
 # as an external library and therefore CANNOT see its regular dependencies.
 # Any crate a test uses directly must be listed here too.
 [dev-dependencies]
+crc32fast = "1.4"
 indicatif = "0.17"
 rayon = "1.12"
 rxdelta = { git = "https://github.com/Lotlab/rxdelta3", tag = "v0.2.2" }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64"] }

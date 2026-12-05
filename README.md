@@ -43,12 +43,31 @@ usage error, so it exits 2 and a script can tell it apart from a broken patch).
 * **Batch is per-job isolated.** One broken patch fails one row; the other jobs stand, exit 1.
 * Colour respects `NO_COLOR` and a non-TTY stdout.
 
+## Zipped ROMs and patches
+
+A source or patch named `*.zip` is **opened**, not patched as raw bytes: the one ROM (or
+patch) inside is extracted next to the output, patched with every guarantee above, and the
+temp file is removed afterwards — on success, failure or panic. An output ending in `.zip`
+is written as a **new** zip holding the patched ROM (the default for a zipped source:
+`Game.zip` → `Game.patched.zip`); the archive is read back and CRC-checked before it is
+published.
+
+* Readmes, images and checksum files inside an archive are ignored. More than one
+  candidate ROM (or patch) is **refused**, with the names listed — no guessing.
+* The source zip is never modified: `--in-place` on a zip is refused.
+* Only `.zip` with a ZIP signature is opened, so `.pk3` / `.apk` / `.jar` targets are still
+  patched as the raw files they are.
+* Deflate and Deflate64 (Windows' choice for zips over ~2 GB). Other methods are refused
+  with a clear error. 7z is not supported yet.
+
 ## Library
 
 The engine lives in the `rompatch` crate (the CLI is a thin shell over it), so a GUI can drive
 it directly: `apply_with_options`, `apply_batch` / `apply_batch_with_progress`, `resolve_format`,
 `recover_in_place`, `parse_manifest` / `load_manifest`, and `bps::expected_source_crc` (read-only
 pre-flight: the source CRC32 a BPS patch's footer promises, for a ✅/⚠️ verdict before Apply).
+`archive::select_entry` / `archive::rom_crc32` describe the ROM inside a zip from its directory
+(no decompression), and `create` accepts zipped original/modified ROMs.
 Progress bars are passed *into* the engine and the engine never finishes a bar it does not own.
 
 Workspace members: `rompatch` (library core), `rompatch-cli` (binary `rompatch`),
@@ -68,7 +87,7 @@ cargo build --release
 
 `./test.sh` is the **only** supported way to run the tests: it caps the log at 20 KB and hands
 back cargo's exit code. A bare `cargo test` can print whole ROMs on a byte-comparison failure.
-Current state: **111 tests, 0 failed** in release; `cargo check --workspace --all-targets` clean.
+Current state: **126 tests, 0 failed** in release; `cargo check --workspace --all-targets` clean.
 
 The design doc and the CLI probe scripts (`probe4a..4d.sh`, one PASS/FAIL line per property)
 live outside this repo, in the sibling `rompatch-dev/` folder.

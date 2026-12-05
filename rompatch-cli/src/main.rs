@@ -25,12 +25,13 @@ const APPLY_HELP: &str = "Usage: rompatch apply <SOURCE> <PATCH> [-o OUTPUT] [OP
 Apply a BPS, IPS, or xdelta3 patch to a source ROM.
 
 Arguments:
-  <SOURCE>    Path to the source ROM
-  <PATCH>     Path to the patch file (.bps, .ips, .xd3)
+  <SOURCE>    Path to the source ROM, or a .zip holding one ROM
+  <PATCH>     Path to the patch file (.bps, .ips, .xd3), or a .zip holding one
 
 Options:
   -o, --output <PATH>       Output file path (default: <source>.patched.<ext>,
-                            written next to the source)
+                            written next to the source). An output ending in
+                            .zip is written as a new zip holding the patched ROM
   --in-place                Patch the source file itself (no separate output).
                             Cannot be combined with -o pointing at another file.
   --overwrite               Replace the output file if it already exists.
@@ -84,7 +85,18 @@ In-place mode (--in-place):
   --expect-before is the only check that can stop a wrong patch BEFORE it
   touches your only copy. --expect-after is verified after the write-back, so it
   can report a bad result but cannot undo it. If a run dies mid-write, heal the
-  file with: rompatch recover <SOURCE>";
+  file with: rompatch recover <SOURCE>
+
+ZIP archives:
+  A SOURCE or PATCH named *.zip is opened, not patched as raw bytes: the one
+  ROM (or patch) inside it is extracted next to the output, patched with every
+  check above, and the temp file is removed afterwards. Readmes, images and
+  checksum files inside the zip are ignored. An archive holding more than one
+  candidate is refused and the candidates are listed; extract the one you mean.
+  The source zip is never modified: --in-place on a zip is refused, and a .zip
+  output (the default for a zipped source) is always a NEW archive.
+  Only .zip is opened; .pk3/.apk/.jar are patched as the raw files they are.
+  Supported compression: Deflate and Deflate64.";
 
 const BATCH_HELP: &str = "Usage: rompatch batch <SOURCE> <PATCH> [<SOURCE> <PATCH> ...] [OPTIONS]
 
@@ -116,6 +128,8 @@ Options:
 
 Notes:
   - Each output defaults to <source>.patched.<ext> next to that source.
+  - Zipped sources/patches work as in `apply` (see `rompatch apply --help`);
+    a zipped source's default output is a new <source>.patched.zip.
   - Every pair is independent: one bad patch is reported as a failed job and
     does not stop the others. Nothing is left behind for a failed job.
   - Two jobs writing the SAME output path refuse the whole run up front: they
@@ -190,11 +204,11 @@ fn main() {
         .subcommand(
             Command::new("apply")
                 .about("Apply a patch to a source ROM (BPS, IPS, xdelta3)")
-                .arg(Arg::new("source").required(true).help("Path to the source ROM"))
+                .arg(Arg::new("source").required(true).help("Path to the source ROM (or a .zip holding one)"))
                 .arg(
                     Arg::new("patch")
                         .required(true)
-                        .help("Path to the patch file (.bps, .ips, .xd3)"),
+                        .help("Path to the patch file (.bps, .ips, .xd3), or a .zip holding one"),
                 )
                 .arg(
                     Arg::new("output")
@@ -566,6 +580,15 @@ fn cmd_apply(m: &clap::ArgMatches) {
             } else {
                 println!("{}", green("✓ Patch applied successfully!"));
                 println!("  Format:      {}", report.format.name());
+                if let Some(entry) = &report.source_entry {
+                    println!("  ROM:         {entry} (from the source zip)");
+                }
+                if let Some(entry) = &report.patch_entry {
+                    println!("  Patch:       {entry} (from the patch zip)");
+                }
+                if let Some(zip_size) = report.archive_size {
+                    println!("  Archive:     {zip_size} bytes (new zip)");
+                }
                 println!(
                     "  Output size: {} bytes{}",
                     report.output_size,

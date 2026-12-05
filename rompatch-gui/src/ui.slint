@@ -89,6 +89,9 @@ export component MainWindow inherits Window {
     in-out property <string> patch-path: "";
     in-out property <string> output-path: "";
     in-out property <bool> skip-verify: false;
+    // Write the patched ROM into a new .zip. Turned on by Rust when a zipped
+    // ROM is picked; the user can change it.
+    in-out property <bool> zip-output: false;
     // Create tab.
     in-out property <string> target-path: "";
     in-out property <string> patch-out-path: "";
@@ -148,7 +151,7 @@ export component MainWindow inherits Window {
 
                 PathRow {
                     label: "ROM:";
-                    placeholder: "Select a ROM file...";
+                    placeholder: "Select a ROM file (a .zip holding one ROM works too)...";
                     kind: "rom";
                     path <=> root.rom-path;
                 }
@@ -160,13 +163,23 @@ export component MainWindow inherits Window {
                 }
                 PathRow {
                     label: "Output:";
-                    placeholder: "Auto: \"<rom> (patched)\" in the ROM's folder";
+                    placeholder: root.zip-output ? "Auto: \"<rom> (patched).zip\" in the ROM's folder"
+                        : "Auto: \"<rom> (patched)\" in the ROM's folder";
                     kind: "output";
                     path <=> root.output-path;
                 }
-                CheckBox {
-                    text: "Skip verification";
-                    checked <=> root.skip-verify;
+                HorizontalLayout {
+                    spacing: 16px;
+                    alignment: start;
+                    vertical-stretch: 0;
+                    CheckBox {
+                        text: "Skip verification";
+                        checked <=> root.skip-verify;
+                    }
+                    CheckBox {
+                        text: "Zip the result";
+                        checked <=> root.zip-output;
+                    }
                 }
                 Button {
                     text: root.busy ? "Patching..." : "Apply Patch";

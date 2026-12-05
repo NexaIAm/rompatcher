@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::Instant;
 use thiserror::Error;
 
+pub mod archive;
 pub mod batch;
 pub mod manifest;
 pub mod bps;
@@ -161,6 +162,13 @@ pub enum RomPatchError {
          Pass --overwrite (CLI) or set allow_overwrite (library) to replace it."
     )]
     ExistingOutput { path: String },
+    /// A `.zip` input could not be used, or a `.zip` output could not be built.
+    ///
+    /// Also the refusal for an ambiguous archive (more than one candidate file):
+    /// `reason` lists the names, because guessing which ROM the user meant is
+    /// exactly the failure class this tool is designed against.
+    #[error("{path}: {reason}")]
+    Archive { path: String, reason: String },
 }
 
 /// Options for [`apply_with_options`].
@@ -246,6 +254,15 @@ pub struct ApplyReport {
     /// Bytes the decoder actually wrote (differs from `output_size` when the target
     /// reuses source bytes). `Some` only on the xdelta3 path.
     pub xdelta_written_bytes: Option<u64>,
+    /// Name of the ROM inside the source `.zip`, when the source was an archive.
+    pub source_entry: Option<String>,
+    /// Name of the patch inside the patch `.zip`, when the patch was an archive.
+    pub patch_entry: Option<String>,
+    /// True when the output was written as a new `.zip`. `output_size` is still
+    /// the size of the patched ROM itself; `archive_size` is the zip's.
+    pub output_zipped: bool,
+    /// Size of the published `.zip`, `Some` only when `output_zipped`.
+    pub archive_size: Option<u64>,
 }
 
 /// The leading bytes of a patch file, for detection and for `-vv` logging.
@@ -255,7 +272,14 @@ pub struct ApplyReport {
 ///
 /// Signatures matched by [`classify_magic`]: `BPS1` → BPS · `PPS1` → PPS ·
 /// `D6 C3 C4` → xdelta3 (VCDIFF) · `PATCH` → IPS · `UPS` → UPS.
+///
+/// A `.zip` patch is looked into: the magic is that of the patch file inside it
+/// (see [`archive::select_entry`]), so detection, `--format` and batch all treat
+/// a zipped patch exactly like a loose one.
 pub fn read_magic(patch: &Path) -> Result<Vec<u8>, RomPatchError> {
+    if archive::is_zip(patch) {
+        return archive::entry_prefix(patch, archive::EntryRole::Patch, 8);
+    }
     let mut f = std::fs::File::open(patch)?;
     let mut magic = [0u8; 8];
     let n = f.read(&mut magic)?;
@@ -534,11 +558,97 @@ fn verify_ram_output(
 
 /// Internal apply that optionally drives a caller-supplied progress bar.
 ///
+/// Archive layer: when the source or patch is a `.zip`, or the output asks for
+/// one, the entries are extracted to temp files next to the output and the
+/// unchanged plain pipeline ([`apply_plain`]) runs on those; a `.zip` output is
+/// then built from the patched ROM. Without archives this is a straight call to
+/// [`apply_plain`]. Batch calls this too, so it gets ZIP support for free.
+pub(crate) fn apply_inner(
+    source: &Path,
+    patch: &Path,
+    out: &Path,
+    opts: &ApplyOptions,
+    progress: Option<&indicatif::ProgressBar>,
+) -> Result<ApplyReport, RomPatchError> {
+    let source_zip = archive::is_zip(source);
+    let patch_zip = archive::is_zip(patch);
+    let out_zip = archive::is_zip_path(out);
+    if !source_zip && !patch_zip && !out_zip {
+        return apply_plain(source, patch, out, opts, progress);
+    }
+
+    // Refusals first, in the same inert order as the plain path: nothing is
+    // extracted, written or healed before these pass.
+    if output::same_file(source, out) {
+        if !opts.in_place {
+            return Err(RomPatchError::SourceIsOutput {
+                path: source.display().to_string(),
+            });
+        }
+        return Err(RomPatchError::Archive {
+            path: source.display().to_string(),
+            reason: "can't patch inside an archive in place; write a new output instead".into(),
+        });
+    }
+    let format = resolve_format(patch, opts.force_format)?;
+    if !opts.allow_overwrite && out.exists() {
+        return Err(RomPatchError::ExistingOutput {
+            path: out.display().to_string(),
+        });
+    }
+
+    let work_dir = archive::work_dir_for(out);
+    let extracted_source = if source_zip {
+        Some(archive::extract_to_temp(source, archive::EntryRole::Rom, &work_dir)?)
+    } else {
+        None
+    };
+    let extracted_patch = if patch_zip {
+        Some(archive::extract_to_temp(patch, archive::EntryRole::Patch, &work_dir)?)
+    } else {
+        None
+    };
+    let source_path = extracted_source.as_ref().map_or(source, |(t, _)| t.path());
+    let patch_path = extracted_patch.as_ref().map_or(patch, |(t, _)| t.path());
+
+    // A zip output is built from a plain temp output.
+    let staged_out = out_zip.then(|| archive::TempFile::new_in(&work_dir, "out"));
+    let plain_out = staged_out.as_ref().map_or(out, |t| t.path());
+
+    // The magic was already checked against the real patch; pin the result so
+    // the temp copy is not re-judged (same bytes, same answer, one less read).
+    let inner_opts = ApplyOptions {
+        force_format: Some(format),
+        ..opts.clone()
+    };
+    let mut report = apply_plain(source_path, patch_path, plain_out, &inner_opts, progress)?;
+    report.format_forced = opts.force_format.is_some();
+    report.source_entry = extracted_source.as_ref().map(|(_, e)| e.name.clone());
+    report.patch_entry = extracted_patch.as_ref().map(|(_, e)| e.name.clone());
+
+    if let Some(staged) = &staged_out {
+        // A skip (xdelta3 idempotent) wrote nothing: there is nothing to zip,
+        // and publishing an empty archive would be the 0.1.0 bug in a new coat.
+        if !report.skipped {
+            let rom_name = match &extracted_source {
+                Some((_, e)) => e.name.clone(),
+                None => source.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            };
+            let entry_name = archive::output_entry_name(out, &rom_name);
+            report.archive_size = Some(archive::zip_single_file(staged.path(), &entry_name, out)?);
+            report.output_zipped = true;
+        }
+    }
+    Ok(report)
+}
+
+/// The plain-file pipeline: no archives, every path is a real file.
+///
 /// The bar is only ever *used*; ownership stays with the caller (batch mode
 /// creates every bar up front so rows can be pinned in input order — see
 /// `batch.rs`). When `progress` is `None`, the xdelta3 path draws its own bar
 /// to stderr, which is the single-file behaviour from Phase 3.
-pub(crate) fn apply_inner(
+fn apply_plain(
     source: &Path,
     patch: &Path,
     out: &Path,
@@ -646,6 +756,10 @@ pub(crate) fn apply_inner(
         format_forced,
         xdelta_windows,
         xdelta_written_bytes: xdelta_written,
+        source_entry: None,
+        patch_entry: None,
+        output_zipped: false,
+        archive_size: None,
     })
 }
 
@@ -709,6 +823,21 @@ pub fn create(
     out: &Path,
     format: PatchFormat,
 ) -> Result<CreateReport, RomPatchError> {
+    // Zipped original/modified ROMs are extracted next to the output first; the
+    // temp files are removed when this function returns, whatever happens.
+    let work_dir = archive::work_dir_for(out);
+    let source_tmp = if archive::is_zip(source) {
+        Some(archive::extract_to_temp(source, archive::EntryRole::Rom, &work_dir)?.0)
+    } else {
+        None
+    };
+    let target_tmp = if archive::is_zip(target) {
+        Some(archive::extract_to_temp(target, archive::EntryRole::Rom, &work_dir)?.0)
+    } else {
+        None
+    };
+    let source = source_tmp.as_ref().map_or(source, |t| t.path());
+    let target = target_tmp.as_ref().map_or(target, |t| t.path());
     match format {
         PatchFormat::Bps => bps::create_bps(source, target, out).map(|r| CreateReport {
             source_size: r.source_size,

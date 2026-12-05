@@ -5,6 +5,7 @@
 //! from the patch's magic bytes, exactly like the CLI), and **Create** calls
 //! `create()` (the one place where picking a format means something).
 
+use rompatch::archive::{self, EntryRole};
 use rompatch::xdelta::XdeltaError;
 use rompatch::{detect_format, ApplyOptions, PatchFormat, RomPatchError};
 use slint::PlatformError;
@@ -70,6 +71,25 @@ fn resolve_output(anchor: &str, output: &str, default_name: &str) -> PathBuf {
     }
 }
 
+/// Default Apply output name: `<stem> (patched).<ext>`, where `<ext>` is `zip`
+/// when zipping the result, else the ROM's own extension, which for a zipped ROM
+/// is the extension of the file *inside* the zip.
+fn default_apply_name(rom: &str, zip_output: bool) -> String {
+    let rom_path = Path::new(rom);
+    if zip_output {
+        return sibling_name(rom_path, " (patched)", Some("zip"));
+    }
+    if archive::is_zip(rom_path) {
+        if let Ok(entry) = archive::select_entry(rom_path, EntryRole::Rom) {
+            let ext = Path::new(&entry.name)
+                .extension()
+                .map(|e| e.to_string_lossy().to_string());
+            return sibling_name(rom_path, " (patched)", Some(ext.as_deref().unwrap_or("")));
+        }
+    }
+    sibling_name(rom_path, " (patched)", None)
+}
+
 /// Format token from the Create tab → engine format + patch file extension.
 fn create_format(token: &str) -> (PatchFormat, &'static str) {
     match token {
@@ -108,8 +128,25 @@ impl Slot {
 }
 
 /// Size, CRC-32 and SHA-256 of a ROM. Runs on a worker thread (hashing is slow).
+/// For a `.zip` it describes the ROM inside it, which is what gets patched.
 fn rom_info_text(rom_path: &str) -> String {
     let path = Path::new(rom_path);
+    if archive::is_zip(path) {
+        return match archive::select_entry(path, EntryRole::Rom) {
+            Ok(entry) => {
+                let sha = archive::entry_sha256(path, EntryRole::Rom)
+                    .unwrap_or_else(|e| format!("N/A ({e})"));
+                format!(
+                    "In archive: {}\nSize: {}\nCRC-32: {:08X}\nSHA-256: {}",
+                    entry.name,
+                    human_bytes(entry.size),
+                    entry.crc32,
+                    sha
+                )
+            }
+            Err(e) => format!("⚠️ {}", e),
+        };
+    }
     let sha = sha256_file(path).unwrap_or_else(|_| "N/A".to_string());
     // CRC-32 first: it's the checksum BPS uses and what ROM databases list.
     let crc = rompatch::bps::file_crc32(path)
@@ -121,6 +158,23 @@ fn rom_info_text(rom_path: &str) -> String {
 /// Format, size and SHA-256 of a patch. Runs on a worker thread.
 fn patch_info_text(patch_path: &str) -> String {
     let path = Path::new(patch_path);
+    if archive::is_zip(path) {
+        let entry = match archive::select_entry(path, EntryRole::Patch) {
+            Ok(entry) => entry,
+            Err(e) => return format!("⚠️ {}", e),
+        };
+        let format = detect_format(path)
+            .map(|f| f.name().to_string())
+            .unwrap_or_else(|_| "Unknown".to_string());
+        let hash = archive::entry_sha256(path, EntryRole::Patch).unwrap_or_else(|_| "N/A".to_string());
+        return format!(
+            "In archive: {}\nFormat: {}\nSize: {}\nSHA-256: {}",
+            entry.name,
+            format,
+            human_bytes(entry.size),
+            hash
+        );
+    }
     let format = detect_format(path)
         .map(|f| f.name().to_string())
         .unwrap_or_else(|_| "Unknown".to_string());
@@ -137,14 +191,20 @@ fn verdict_text(rom: &str, patch: &str) -> String {
         return String::new();
     }
     let patch_path = Path::new(patch);
-    if !matches!(detect_format(patch_path), Ok(PatchFormat::Bps)) {
-        return "ℹ️ No source hash in this format, so the ROM can't be checked before patching.".to_string();
+    match detect_format(patch_path) {
+        Ok(PatchFormat::Bps) => {}
+        Ok(_) => {
+            return "ℹ️ No source hash in this format, so the ROM can't be checked before patching.".to_string()
+        }
+        Err(e) => return format!("⚠️ Can't use this patch\n{}", patch_problem(&e)),
     }
     let expected = match rompatch::bps::expected_source_crc(patch_path) {
         Ok(Some(crc)) => crc,
         _ => return "ℹ️ Couldn't read the expected hash from this patch.".to_string(),
     };
-    match rompatch::bps::file_crc32(Path::new(rom)) {
+    // For a zipped ROM this is the CRC the zip's directory records for it:
+    // instant, and re-checked by the zip reader when the ROM is extracted.
+    match archive::rom_crc32(Path::new(rom)) {
         Ok(actual) if actual == expected => {
             format!("✅ Hash Matches\nROM CRC32 {:08X} is what this patch expects.", actual)
         }
@@ -153,6 +213,16 @@ fn verdict_text(rom: &str, patch: &str) -> String {
             expected, actual
         ),
         Err(e) => format!("ℹ️ Couldn't hash the ROM: {}", e),
+    }
+}
+
+/// Plain-language reason a patch can't be used.
+fn patch_problem(e: &RomPatchError) -> String {
+    match e {
+        RomPatchError::UnsupportedFormat => {
+            "It isn't a BPS, IPS or xdelta3 patch (the first bytes don't match any of them).".to_string()
+        }
+        other => other.to_string(),
     }
 }
 
@@ -195,6 +265,13 @@ fn spawn_sidebar_update(weak: slint::Weak<MainWindow>, path: String, slot: Slot)
 
 fn inspect(weak: &slint::Weak<MainWindow>, path: SharedString, slot: Slot) {
     let path = path.to_string();
+    // Zip in, zip out by default: someone who keeps a zipped set most likely
+    // wants the patched ROM zipped too. The checkbox stays theirs to change.
+    if matches!(slot, Slot::Rom) && archive::is_zip(Path::new(&path)) {
+        if let Some(w) = weak.upgrade() {
+            w.set_zip_output(true);
+        }
+    }
     if path.is_empty() {
         if let Some(w) = weak.upgrade() {
             slot.set_info(&w, SharedString::new());
@@ -305,22 +382,37 @@ fn run_apply_job(weak: slint::Weak<MainWindow>, rom: String, patch: String, out:
     let start = Instant::now();
     match rompatch::apply_with_options(Path::new(&rom), Path::new(&patch), &out, &opts) {
         Ok(report) => {
-            post_log(&weak, format!(
-                "✅ Patch applied successfully!\n\n\
-                 Format: {}\n\
-                 Output: {} ({} bytes)\n\
-                 Time: {} ms\n\
-                 Verified: {}",
-                report.format.name(),
-                out.display(),
-                report.output_size,
-                start.elapsed().as_millis(),
-                report.source_verified,
-            ));
+            let mut lines = vec![
+                "✅ Patch applied successfully!".to_string(),
+                String::new(),
+                format!("Format: {}", report.format.name()),
+            ];
+            if let Some(entry) = &report.source_entry {
+                lines.push(format!("ROM from archive: {}", entry));
+            }
+            if let Some(entry) = &report.patch_entry {
+                lines.push(format!("Patch from archive: {}", entry));
+            }
+            match report.archive_size {
+                Some(zip_size) => lines.push(format!(
+                    "Output: {} ({} ROM, {} zipped)",
+                    out.display(),
+                    human_bytes(report.output_size),
+                    human_bytes(zip_size)
+                )),
+                None => lines.push(format!("Output: {} ({} bytes)", out.display(), report.output_size)),
+            }
+            lines.push(format!("Time: {} ms", start.elapsed().as_millis()));
+            lines.push(format!("Verified: {}", report.source_verified));
+            post_log(&weak, lines.join("\n"));
             post_done(&weak, true);
         }
         Err(e) => {
-            post_log(&weak, format!("❌ Error: {}", e));
+            if matches!(e, RomPatchError::UnsupportedFormat) {
+                post_log(&weak, format!("❌ Error: {}: {}", patch, patch_problem(&e)));
+            } else {
+                post_log(&weak, format!("❌ Error: {}", e));
+            }
             if let Some(explanation) = wrong_rom_explanation(&e) {
                 post_log(&weak, explanation.clone());
                 post_done(&weak, false);
@@ -387,9 +479,9 @@ fn main() -> Result<(), PlatformError> {
         let kind = kind.to_string();
         let rom_exts = [
             "sfc", "smc", "nes", "fds", "bin", "md", "gen", "smd", "gb", "gbc", "gba", "sms",
-            "gg", "pce", "n64", "z64", "v64", "nds", "iso",
+            "gg", "pce", "n64", "z64", "v64", "nds", "iso", "zip",
         ];
-        let patch_exts = ["bps", "ips", "xd3", "xdelta", "xdelta3", "vcdiff"];
+        let patch_exts = ["bps", "ips", "xd3", "xdelta", "xdelta3", "vcdiff", "zip"];
 
         let (title, filter): (&str, Option<(&str, &[&str])>) = match kind.as_str() {
             "rom" => ("Select ROM", Some(("ROM files", &rom_exts))),
@@ -437,7 +529,7 @@ fn main() -> Result<(), PlatformError> {
                 return; // one job at a time
             }
             let (rom, patch) = (rom.to_string(), patch.to_string());
-            let out = resolve_output(&rom, &output, &sibling_name(Path::new(&rom), " (patched)", None));
+            let out = resolve_output(&rom, &output, &default_apply_name(&rom, window.get_zip_output()));
 
             window.set_log_text(SharedString::new());
             window.set_progress_value(0.0);

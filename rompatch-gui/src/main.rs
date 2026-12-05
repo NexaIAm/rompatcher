@@ -1,17 +1,22 @@
 //! rompatch-gui: Slint frontend for the rompatch engine.
 //!
 //! Thin wrapper over the `rompatch` library crate — no logic duplication.
-//! The GUI calls `apply_with_options()` directly, exactly like the CLI does.
+//! Two tabs: **Apply** calls `apply_with_options()` (the format is detected
+//! from the patch's magic bytes, exactly like the CLI), and **Create** calls
+//! `create()` (the one place where picking a format means something).
 
+use rompatch::xdelta::XdeltaError;
+use rompatch::{detect_format, ApplyOptions, PatchFormat, RomPatchError};
 use slint::PlatformError;
 use slint::SharedString;
-use std::path::Path;
-use rompatch::{ApplyOptions, detect_format};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 slint::include_modules!();
 
-/// Append a line to the log panel, keeping it in the UI thread.
+// ── Small helpers ───────────────────────────────────────────────────────
+
+/// Append a line to the log panel. UI thread only.
 fn log_line(window: &MainWindow, msg: impl AsRef<str>) {
     let msg = msg.as_ref();
     let current = window.get_log_text().to_string();
@@ -33,47 +38,97 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     rompatch::xdelta::hash_file(path).map_err(|e| e.to_string())
 }
 
-/// Extract the expected and actual hashes from a hash mismatch error.
-fn extract_hash_mismatch(error: &rompatch::RomPatchError) -> Option<(String, String, String)> {
-    match error {
-        rompatch::RomPatchError::HashMismatch { phase, expected, actual } => {
-            Some((phase.to_string(), expected.clone(), actual.clone()))
-        }
-        rompatch::RomPatchError::Xdelta(rompatch::xdelta::XdeltaError::FileChecksumMismatch { phase, algo, expected, actual }) => {
-            Some((format!("{} ({})", phase, algo), expected.clone(), actual.clone()))
-        }
-        _ => None,
+fn file_size_text(path: &str) -> String {
+    std::fs::metadata(Path::new(path))
+        .map(|m| human_bytes(m.len()))
+        .unwrap_or_else(|_| "N/A".to_string())
+}
+
+/// `<stem><suffix>.<ext>` (extension taken from `file` unless `ext` is given),
+/// or `<stem><suffix>` when there is no extension at all.
+fn sibling_name(file: &Path, suffix: &str, ext: Option<&str>) -> String {
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = ext
+        .map(str::to_string)
+        .or_else(|| file.extension().map(|e| e.to_string_lossy().to_string()));
+    match ext {
+        Some(e) if !e.is_empty() => format!("{}{}.{}", stem, suffix, e),
+        _ => format!("{}{}", stem, suffix),
     }
 }
 
-/// Build the ROM sidebar text. Runs on a worker thread (hashing is slow).
+/// Where a job writes: the default name next to `anchor`, or inside the chosen
+/// folder, or the typed file path as-is.
+fn resolve_output(anchor: &str, output: &str, default_name: &str) -> PathBuf {
+    if output.is_empty() {
+        let dir = Path::new(anchor).parent().unwrap_or_else(|| Path::new("."));
+        dir.join(default_name)
+    } else if Path::new(output).is_dir() {
+        Path::new(output).join(default_name)
+    } else {
+        PathBuf::from(output)
+    }
+}
+
+/// Format token from the Create tab → engine format + patch file extension.
+fn create_format(token: &str) -> (PatchFormat, &'static str) {
+    match token {
+        "ips" => (PatchFormat::Ips, "ips"),
+        "xdelta3" => (PatchFormat::Xdelta3, "xd3"),
+        _ => (PatchFormat::Bps, "bps"),
+    }
+}
+
+// ── Sidebar (worker-thread hashing) ─────────────────────────────────────
+
+/// Which sidebar entry a path belongs to.
+#[derive(Clone, Copy)]
+enum Slot {
+    Rom,
+    Patch,
+    Target,
+}
+
+impl Slot {
+    fn current_path(self, w: &MainWindow) -> SharedString {
+        match self {
+            Slot::Rom => w.get_rom_path(),
+            Slot::Patch => w.get_patch_path(),
+            Slot::Target => w.get_target_path(),
+        }
+    }
+
+    fn set_info(self, w: &MainWindow, text: SharedString) {
+        match self {
+            Slot::Rom => w.set_rom_info(text),
+            Slot::Patch => w.set_patch_info(text),
+            Slot::Target => w.set_target_info(text),
+        }
+    }
+}
+
+/// Size, CRC-32 and SHA-256 of a ROM. Runs on a worker thread (hashing is slow).
 fn rom_info_text(rom_path: &str) -> String {
     let path = Path::new(rom_path);
-    let size = std::fs::metadata(path)
-        .map(|m| human_bytes(m.len()))
-        .unwrap_or_else(|_| "N/A".to_string());
     let sha = sha256_file(path).unwrap_or_else(|_| "N/A".to_string());
     // CRC-32 first: it's the checksum BPS uses and what ROM databases list.
     let crc = rompatch::bps::file_crc32(path)
         .map(|c| format!("{:08X}", c))
         .unwrap_or_else(|_| "N/A".to_string());
-    format!("Size: {}\nCRC-32: {}\nSHA-256: {}", size, crc, sha)
+    format!("Size: {}\nCRC-32: {}\nSHA-256: {}", file_size_text(rom_path), crc, sha)
 }
 
-/// Build the patch sidebar text. Runs on a worker thread.
+/// Format, size and SHA-256 of a patch. Runs on a worker thread.
 fn patch_info_text(patch_path: &str) -> String {
     let path = Path::new(patch_path);
     let format = detect_format(path)
         .map(|f| f.name().to_string())
         .unwrap_or_else(|_| "Unknown".to_string());
-    let size = std::fs::metadata(path)
-        .map(|m| human_bytes(m.len()))
-        .unwrap_or_else(|_| "N/A".to_string());
     let hash = sha256_file(path).unwrap_or_else(|_| "N/A".to_string());
-    format!("Format: {}\nSize: {}\nSHA-256: {}", format, size, hash)
+    format!("Format: {}\nSize: {}\nSHA-256: {}", format, file_size_text(patch_path), hash)
 }
 
-/// Pre-flight verdict for the current ROM + patch pair.
+/// Pre-flight verdict for the current ROM + patch pair (Apply tab).
 ///
 /// BPS stores the source CRC32 in its footer, so we can check it for real.
 /// IPS and xdelta3 carry no source hash, so the honest answer is "can't say".
@@ -82,8 +137,7 @@ fn verdict_text(rom: &str, patch: &str) -> String {
         return String::new();
     }
     let patch_path = Path::new(patch);
-    let format = detect_format(patch_path);
-    if !matches!(format, Ok(rompatch::PatchFormat::Bps)) {
+    if !matches!(detect_format(patch_path), Ok(PatchFormat::Bps)) {
         return "ℹ️ No source hash in this format, so the ROM can't be checked before patching.".to_string();
     }
     let expected = match rompatch::bps::expected_source_crc(patch_path) {
@@ -123,23 +177,37 @@ fn spawn_verdict_update(weak: slint::Weak<MainWindow>) {
 /// Compute a sidebar entry off the UI thread, then hand the result back to
 /// the event loop. The result is dropped if the path changed while we worked,
 /// so a slow hash of an old file can't overwrite a newer one.
-fn spawn_sidebar_update(weak: slint::Weak<MainWindow>, path: String, is_rom: bool) {
+fn spawn_sidebar_update(weak: slint::Weak<MainWindow>, path: String, slot: Slot) {
     std::thread::spawn(move || {
-        let text = if is_rom { rom_info_text(&path) } else { patch_info_text(&path) };
+        let text = match slot {
+            Slot::Patch => patch_info_text(&path),
+            Slot::Rom | Slot::Target => rom_info_text(&path),
+        };
         let _ = slint::invoke_from_event_loop(move || {
             let Some(window) = weak.upgrade() else { return };
-            let current = if is_rom { window.get_rom_path() } else { window.get_patch_path() };
-            if current.as_str() != path.as_str() {
+            if slot.current_path(&window).as_str() != path.as_str() {
                 return; // stale result
             }
-            if is_rom {
-                window.set_rom_info(text.into());
-            } else {
-                window.set_patch_info(text.into());
-            }
+            slot.set_info(&window, text.into());
         });
     });
 }
+
+fn inspect(weak: &slint::Weak<MainWindow>, path: SharedString, slot: Slot) {
+    let path = path.to_string();
+    if path.is_empty() {
+        if let Some(w) = weak.upgrade() {
+            slot.set_info(&w, SharedString::new());
+        }
+    } else {
+        spawn_sidebar_update(weak.clone(), path, slot);
+    }
+    if !matches!(slot, Slot::Target) {
+        spawn_verdict_update(weak.clone());
+    }
+}
+
+// ── Worker → UI messaging ───────────────────────────────────────────────
 
 /// Append a log line from a worker thread.
 fn post_log(weak: &slint::Weak<MainWindow>, msg: impl Into<String>) {
@@ -152,267 +220,236 @@ fn post_log(weak: &slint::Weak<MainWindow>, msg: impl Into<String>) {
     });
 }
 
-/// Mark the job finished from a worker thread.
+/// Mark the job finished from a worker thread. On failure the log opens, since
+/// it is hidden by default and is where the error text lives.
 fn post_done(weak: &slint::Weak<MainWindow>, success: bool) {
     let weak = weak.clone();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(window) = weak.upgrade() {
             window.set_busy(false);
             window.set_progress_value(if success { 1.0 } else { 0.0 });
+            if !success {
+                window.set_log_visible(true);
+            }
         }
     });
 }
 
-fn file_size_text(path: &str) -> String {
-    std::fs::metadata(Path::new(path))
-        .map(|m| human_bytes(m.len()))
-        .unwrap_or_else(|_| "N/A".to_string())
+/// Show a one-button warning dialog. Called from a worker thread on purpose:
+/// rfd's Linux backend (xdg-portal, falling back to zenity) blocks only the
+/// caller, so the window keeps repainting while the dialog is open.
+fn show_warning(title: &str, message: &str) {
+    rfd::MessageDialog::new()
+        .set_title(title)
+        .set_description(message)
+        .set_level(rfd::MessageLevel::Warning)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
 }
 
-/// Where the patched file goes: `<stem> (patched).<ext>` next to the ROM, or
-/// inside the chosen folder, or the typed file path as-is.
-fn resolve_output_path(rom: &str, output: &str) -> String {
-    let rom_path = Path::new(rom);
-    let default_name = || {
-        let stem = rom_path.file_stem().unwrap_or_default().to_string_lossy();
-        let ext = rom_path.extension().unwrap_or_default().to_string_lossy();
-        format!("{} (patched).{}", stem, ext)
+// ── Apply ───────────────────────────────────────────────────────────────
+
+/// A plain-language explanation for the errors that mean "this ROM is not the
+/// one the patch was made for". `None` for every other error.
+///
+/// There is deliberately no "Apply anyway": none of these checks can be waived.
+/// BPS's source CRC is enforced again by the flips decoder (pinned by
+/// `test_bps_decoder_floor_refuses_a_forged_footer`), and xdelta3's checksums
+/// are always on in the engine (`verify_checksums: true`), whatever "Skip
+/// verification" says. A retry button would only fail a second time.
+fn wrong_rom_explanation(error: &RomPatchError) -> Option<String> {
+    const CAUSES: &str = "Common causes:\n\
+        • a different region or revision of the game\n\
+        • the ROM is already patched\n\
+        • the dump has a copier header (e.g. SNES .smc with 512 extra bytes)";
+    let text = match error {
+        RomPatchError::SourceCrcMismatch { expected, computed } => format!(
+            "This ROM isn't the one the patch was made for.\n\n\
+             Patch expects CRC32: {:08X}\n\
+             This ROM is CRC32:   {:08X}\n\n{}\n\n\
+             Nothing was written.",
+            expected, computed, CAUSES
+        ),
+        RomPatchError::Flips(flips::Error::ToOutput) => "This ROM already looks patched: it matches the \
+             patch's output, not its input.\n\nNothing was written."
+            .to_string(),
+        RomPatchError::Flips(flips::Error::NotThis) | RomPatchError::SourceMismatch => format!(
+            "This ROM isn't the one the patch was made for.\n\n{}\n\nNothing was written.",
+            CAUSES
+        ),
+        RomPatchError::Xdelta(XdeltaError::TargetChecksumMismatch { expected, actual }) => format!(
+            "The patched result failed the patch's own checksum \
+             (expected {:08X}, got {:08X}), so it was thrown away.\n\n\
+             This almost always means the ROM isn't the one the patch was made for.\n\n{}\n\n\
+             Nothing was written.",
+            expected, actual, CAUSES
+        ),
+        RomPatchError::HashMismatch { phase, expected, actual } => format!(
+            "The {} SHA-256 doesn't match.\n\nExpected: {}\nActual:   {}\n\nNothing was written.",
+            phase, expected, actual
+        ),
+        RomPatchError::Xdelta(XdeltaError::FileChecksumMismatch { phase, algo, expected, actual }) => {
+            format!(
+                "The {} {} doesn't match.\n\nExpected: {}\nActual:   {}\n\nNothing was written.",
+                phase, algo, expected, actual
+            )
+        }
+        _ => return None,
     };
-    if output.is_empty() {
-        let dir = rom_path.parent().unwrap_or_else(|| Path::new("."));
-        dir.join(default_name()).to_string_lossy().to_string()
-    } else if Path::new(output).is_dir() {
-        Path::new(output).join(default_name()).to_string_lossy().to_string()
-    } else {
-        output.to_string()
-    }
+    Some(text)
 }
 
 /// The whole apply job, run on a worker thread. Never touches the window
 /// directly: every UI change goes through `post_log` / `post_done`.
-fn run_apply_job(
-    weak: slint::Weak<MainWindow>,
-    rom: String,
-    patch: String,
-    out_path: String,
-    opts: ApplyOptions,
-) {
-    let (rom_p, patch_p, out_p) = (Path::new(&rom), Path::new(&patch), Path::new(&out_path));
+fn run_apply_job(weak: slint::Weak<MainWindow>, rom: String, patch: String, out: PathBuf, opts: ApplyOptions) {
     let start = Instant::now();
-
-    match rompatch::apply_with_options(rom_p, patch_p, out_p, &opts) {
+    match rompatch::apply_with_options(Path::new(&rom), Path::new(&patch), &out, &opts) {
         Ok(report) => {
             post_log(&weak, format!(
                 "✅ Patch applied successfully!\n\n\
                  Format: {}\n\
                  Output: {} ({} bytes)\n\
                  Time: {} ms\n\
-                 Verified: {}\n\
-                 In-place: {}",
+                 Verified: {}",
                 report.format.name(),
-                out_path,
+                out.display(),
                 report.output_size,
                 start.elapsed().as_millis(),
                 report.source_verified,
-                report.in_place,
             ));
             post_done(&weak, true);
         }
         Err(e) => {
             post_log(&weak, format!("❌ Error: {}", e));
-            let Some((phase, expected, actual)) = extract_hash_mismatch(&e) else {
+            if let Some(explanation) = wrong_rom_explanation(&e) {
+                post_log(&weak, explanation.clone());
                 post_done(&weak, false);
-                return;
-            };
-
-            let message = format!(
-                "⚠️  ROM Hash Mismatch\n\n\
-                 The {} hash doesn't match the patch's expected hash.\n\n\
-                 Expected: {}\n\
-                 Actual:   {}\n\n\
-                 This often happens when:\n\
-                 • The ROM is already patched\n\
-                 • The patch was made for a different region\n\
-                 • The ROM is from a different source\n\n\
-                 Apply the patch anyway?",
-                phase, expected, actual
-            );
-            post_log(&weak, message.clone());
-
-            // Shown from this worker thread on purpose: rfd's Linux backend
-            // (xdg-portal, falling back to zenity) blocks only the caller, so
-            // the window keeps repainting while the question is open.
-            let response = rfd::MessageDialog::new()
-                .set_title("ROM Hash Mismatch")
-                .set_description(&message)
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .show();
-            if response != rfd::MessageDialogResult::Yes {
-                post_log(&weak, "❌ Patch application cancelled.");
+                show_warning("Wrong ROM for this patch", &explanation);
+            } else {
                 post_done(&weak, false);
-                return;
-            }
-
-            post_log(&weak, "🔓 Verification skipped — applying patch anyway...");
-            let retry_opts = ApplyOptions { verify: false, expect_before: None, ..opts };
-            let retry_start = Instant::now();
-            match rompatch::apply_with_options(rom_p, patch_p, out_p, &retry_opts) {
-                Ok(report) => {
-                    post_log(&weak, format!(
-                        "✅ Patch applied (verification skipped)!\n\n\
-                         Format: {}\n\
-                         Output: {} ({} bytes)\n\
-                         Time: {} ms",
-                        report.format.name(),
-                        out_path,
-                        report.output_size,
-                        retry_start.elapsed().as_millis(),
-                    ));
-                    post_done(&weak, true);
-                }
-                Err(e) => {
-                    post_log(&weak, format!("❌ Error: {}", e));
-                    post_done(&weak, false);
-                }
             }
         }
     }
 }
 
+// ── Create ──────────────────────────────────────────────────────────────
+
+/// The whole create job, run on a worker thread.
+fn run_create_job(
+    weak: slint::Weak<MainWindow>,
+    source: String,
+    target: String,
+    out: PathBuf,
+    format: PatchFormat,
+) {
+    let start = Instant::now();
+    match rompatch::create(Path::new(&source), Path::new(&target), &out, format) {
+        Ok(report) => {
+            post_log(&weak, format!(
+                "✅ Patch created!\n\n\
+                 Format: {}\n\
+                 Patch: {} ({})\n\
+                 Original: {} · Modified: {}\n\
+                 Time: {} ms",
+                format.name(),
+                out.display(),
+                human_bytes(report.patch_size),
+                human_bytes(report.source_size),
+                human_bytes(report.target_size),
+                start.elapsed().as_millis(),
+            ));
+            post_done(&weak, true);
+        }
+        Err(e) => {
+            let hint = match &e {
+                RomPatchError::Flips(flips::Error::Identical) => {
+                    Some("The original and modified ROMs are identical, so there is nothing to patch.")
+                }
+                _ => None,
+            };
+            post_log(&weak, format!("❌ Error: {}", e));
+            if let Some(hint) = hint {
+                post_log(&weak, hint);
+            }
+            post_done(&weak, false);
+        }
+    }
+}
+
+// ── main ────────────────────────────────────────────────────────────────
+
 fn main() -> Result<(), PlatformError> {
     let window = MainWindow::new()?;
 
-    // ── File dialog API (using rfd crate) ────────────────────────────
+    // ── File dialogs (rfd) ───────────────────────────────────────────
+    // Returns "" on cancel; the .slint side keeps the old value in that case.
     window.global::<FileDialogApi>().on_pick_file(|kind: SharedString| {
         let kind = kind.to_string();
-        let title = if kind == "output" { "Choose Output Folder" } else { "Select File" };
+        let rom_exts = [
+            "sfc", "smc", "nes", "fds", "bin", "md", "gen", "smd", "gb", "gbc", "gba", "sms",
+            "gg", "pce", "n64", "z64", "v64", "nds", "iso",
+        ];
+        let patch_exts = ["bps", "ips", "xd3", "xdelta", "xdelta3", "vcdiff"];
 
-        let exts: Vec<&str> = match kind.as_str() {
-            "rom" => vec![
-                // SNES
-                "sfc", "smc", "sfc.xz", "smc.xz",
-                // NES
-                "nes", "fds", "nes.xz", "fds.xz",
-                // MD/Genesis
-                "bin", "cue", "chd", "md",
-                // GB
-                "gb", "gb.xz",
-                // GBC
-                "gbc", "gbc.xz",
-                // GBA
-                "gba", "gba.xz",
-                // Master System
-                "sms", "sms.xz",
-                // Other common formats
-                "iso", "zip", "7z",
-            ],
-            "patch" => vec!["bps", "ips", "xd3", "xdelta3"],
-            _ => vec![],
+        let (title, filter): (&str, Option<(&str, &[&str])>) = match kind.as_str() {
+            "rom" => ("Select ROM", Some(("ROM files", &rom_exts))),
+            "target" => ("Select Modified ROM", Some(("ROM files", &rom_exts))),
+            "patch" => ("Select Patch", Some(("Patch files", &patch_exts))),
+            _ => ("Choose Output Folder", None),
         };
 
         let mut dialog = rfd::FileDialog::new().set_title(title);
-        
-        if !exts.is_empty() {
-            // Add specific filter first
-            dialog = dialog.add_filter(&format!("{} files", kind.to_uppercase()), &exts);
-            // Add "All Files" as fallback so the dialog always shows something
-            dialog = dialog.add_filter("All Files", &["*"]);
-        } else {
-            // No specific filter, show all files
-            dialog = dialog.add_filter("All Files", &["*"]);
+        if let Some((name, exts)) = filter {
+            dialog = dialog.add_filter(name, exts);
         }
+        // "All Files" as a fallback so an unusual extension is still pickable.
+        dialog = dialog.add_filter("All Files", &["*"]);
 
-        if kind == "output" {
-            // Use pick_folder for output
-            dialog.pick_folder().map(|p| p.to_string_lossy().to_string()).unwrap_or_default().into()
-        } else {
-            dialog.pick_file().map(|p| p.to_string_lossy().to_string()).unwrap_or_default().into()
-        }
-    });
-
-    // ── Patch info API ───────────────────────────────────────────────
-    window.global::<PatchApi>().on_detect_format(|patch_path: SharedString| {
-        detect_format(Path::new(patch_path.as_str()))
-            .map(|f| f.name().to_string())
-            .unwrap_or_else(|_| "Unknown".to_string())
-            .into()
-    });
-
-    window.global::<PatchApi>().on_file_size(|path: SharedString| {
-        std::fs::metadata(Path::new(path.as_str()))
-            .map(|m| human_bytes(m.len()))
-            .unwrap_or_else(|_| "N/A".to_string())
-            .into()
-    });
-
-    window.global::<PatchApi>().on_sha256(|path: SharedString| {
-        match sha256_file(Path::new(path.as_str())) {
-            Ok(hash) => hash.into(),
-            Err(_) => "N/A".to_string().into(),
-        }
+        let picked = if kind == "output" { dialog.pick_folder() } else { dialog.pick_file() };
+        picked.map(|p| p.to_string_lossy().to_string()).unwrap_or_default().into()
     });
 
     // ── Sidebar inspection (triggered by Slint `changed` handlers) ──
-    window.global::<PatchApi>().on_inspect_rom({
+    let api = window.global::<PatchApi>();
+    api.on_inspect_rom({
         let weak = window.as_weak();
-        move |path: SharedString| {
-            let path = path.to_string();
-            if path.is_empty() {
-                if let Some(w) = weak.upgrade() { w.set_rom_info(String::new().into()); }
-                spawn_verdict_update(weak.clone());
-                return;
-            }
-            spawn_sidebar_update(weak.clone(), path, true);
-            spawn_verdict_update(weak.clone());
-        }
+        move |path| inspect(&weak, path, Slot::Rom)
     });
-    window.global::<PatchApi>().on_inspect_patch({
+    api.on_inspect_patch({
         let weak = window.as_weak();
-        move |path: SharedString| {
-            let path = path.to_string();
-            if path.is_empty() {
-                if let Some(w) = weak.upgrade() { w.set_patch_info(String::new().into()); }
-                spawn_verdict_update(weak.clone());
-                return;
-            }
-            spawn_sidebar_update(weak.clone(), path, false);
-            spawn_verdict_update(weak.clone());
-        }
+        move |path| inspect(&weak, path, Slot::Patch)
+    });
+    api.on_inspect_target({
+        let weak = window.as_weak();
+        move |path| inspect(&weak, path, Slot::Target)
     });
 
-    // ── Apply patch API ──────────────────────────────────────────────
+    // ── Apply ────────────────────────────────────────────────────────
     //
     // The handler runs on the UI thread, so it only does cheap work: resolve
     // the output path, reset the panel, flip `busy`, and hand the job to a
-    // worker thread. Everything slow (patching, the mismatch dialog, the
-    // retry) happens on that worker; log lines and the final state come back
-    // through `invoke_from_event_loop`, so the window keeps repainting.
-    window.global::<PatchApi>().on_apply_patch({
-        let weak_window = window.as_weak();
-        move |rom: SharedString, patch: SharedString, output: SharedString, verify: bool| {
-            let Some(window) = weak_window.upgrade() else { return };
+    // worker thread.
+    api.on_apply_patch({
+        let weak = window.as_weak();
+        move |rom, patch, output, verify| {
+            let Some(window) = weak.upgrade() else { return };
             if window.get_busy() {
                 return; // one job at a time
             }
+            let (rom, patch) = (rom.to_string(), patch.to_string());
+            let out = resolve_output(&rom, &output, &sibling_name(Path::new(&rom), " (patched)", None));
 
-            let rom = rom.to_string();
-            let patch = patch.to_string();
-            let out_path = resolve_output_path(&rom, &output);
-
-            window.set_log_text(String::new().into());
+            window.set_log_text(SharedString::new());
             window.set_progress_value(0.0);
             window.set_busy(true);
-
             log_line(&window, if verify { "🔍 Verification enabled" } else { "⚡ Verification disabled" });
             log_line(&window, format!("   ROM:    {} ({})", rom, file_size_text(&rom)));
             log_line(&window, format!("   Patch:  {} ({})", patch, file_size_text(&patch)));
-            log_line(&window, format!("   Output: {}", out_path));
+            log_line(&window, format!("   Output: {}", out.display()));
             log_line(&window, "⏳ Patching...");
 
-            // No `expect_before`: the old code set it to the SHA-256 of the ROM
-            // it had just hashed, so it always matched and only cost a full
-            // read of the ROM on the UI thread. The real source check is the
-            // format's own (BPS footer CRC, VCDIFF checksums).
+            // No `expect_before`: hashing the ROM and then "expecting" that same
+            // hash always matches. The real source checks are the format's own.
             let opts = ApplyOptions {
                 verify,
                 idempotent_skip: false,
@@ -422,11 +459,56 @@ fn main() -> Result<(), PlatformError> {
                 force_format: None,
                 allow_overwrite: false,
             };
-
             let weak = window.as_weak();
-            std::thread::spawn(move || {
-                run_apply_job(weak, rom, patch, out_path, opts);
-            });
+            std::thread::spawn(move || run_apply_job(weak, rom, patch, out, opts));
+        }
+    });
+
+    // ── Create ───────────────────────────────────────────────────────
+    api.on_create_patch({
+        let weak = window.as_weak();
+        move |source, target, output, format_token| {
+            let Some(window) = weak.upgrade() else { return };
+            if window.get_busy() {
+                return;
+            }
+            let (source, target) = (source.to_string(), target.to_string());
+            let (format, ext) = create_format(format_token.as_str());
+            let out = resolve_output(&target, &output, &sibling_name(Path::new(&target), "", Some(ext)));
+
+            window.set_log_text(SharedString::new());
+            window.set_progress_value(0.0);
+            log_line(&window, format!("   Original: {} ({})", source, file_size_text(&source)));
+            log_line(&window, format!("   Modified: {} ({})", target, file_size_text(&target)));
+            log_line(&window, format!("   Patch:    {} ({})", out.display(), format.name()));
+
+            // The engine's `create()` replaces an existing file without asking
+            // (apply refuses; create has no such guard yet). Refuse here so a
+            // patch someone downloaded or made earlier is never clobbered.
+            if out.exists() {
+                log_line(&window, format!(
+                    "❌ {} already exists; refusing to overwrite. Delete it or pick another output.",
+                    out.display()
+                ));
+                window.set_log_visible(true);
+                return;
+            }
+
+            // IPS offsets are 3 bytes, so nothing past 16 MiB is addressable.
+            // flips reports that case as "memory allocation failed", which sends
+            // people hunting for a RAM problem; say what is actually wrong.
+            const IPS_LIMIT: u64 = 16 << 20;
+            let size = |p: &str| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            if format == PatchFormat::Ips && size(&source).max(size(&target)) > IPS_LIMIT {
+                log_line(&window, "❌ IPS can't address data past 16 MiB, and one of these ROMs is larger. Use BPS or xdelta3.");
+                window.set_log_visible(true);
+                return;
+            }
+
+            window.set_busy(true);
+            log_line(&window, "⏳ Creating patch...");
+            let weak = window.as_weak();
+            std::thread::spawn(move || run_create_job(weak, source, target, out, format));
         }
     });
 

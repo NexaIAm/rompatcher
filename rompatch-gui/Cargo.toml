@@ -8,6 +8,9 @@ license = "GPL-3.0"
 [dependencies]
 slint = "1.19.1"
 rompatch = { path = "../rompatch" }
+# Same version as the engine, so it unifies; the GUI names flips::Error variants
+# to explain wrong-ROM refusals.
+flips = "0.2.1"
 rfd = "0.14"
 
 [build-dependencies]

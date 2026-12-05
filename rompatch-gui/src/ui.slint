@@ -1,6 +1,7 @@
 // rompatch GUI — main window layout.
-// Full layout: format tabs, file pickers, output path, skip-verify, log panel,
-// and a full-height info sidebar on the right.
+// Two tabs: Apply (format detected from the patch) and Create (format chosen
+// by the user). Shared progress bar + toggleable log, and a full-height info
+// sidebar on the right.
 
 import {
     Button,
@@ -11,54 +12,104 @@ import {
     Palette,
 } from "std-widgets.slint";
 
-// Global bridge to Rust for file dialogs and engine calls.
+// Global bridge to Rust for file dialogs. Not `pure`: it opens a modal dialog.
+// Returns "" when the dialog is cancelled.
 export global FileDialogApi {
-    pure callback pick-file(kind: string) -> string;
+    callback pick-file(kind: string) -> string;
 }
 
 // Global bridge to Rust for the patch engine.
 export global PatchApi {
-    pure callback detect-format(patch-path: string) -> string;
-    pure callback file-size(path: string) -> string;
-    pure callback sha256(path: string) -> string;
     callback inspect-rom(path: string);
     callback inspect-patch(path: string);
+    callback inspect-target(path: string);
     callback apply-patch(rom: string, patch: string, output: string, verify: bool);
+    callback create-patch(source: string, target: string, output: string, format: string);
+}
+
+// One labelled path row: label, text field, Browse button. A cancelled
+// dialog keeps the current value instead of wiping it.
+component PathRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> placeholder;
+    in property <string> kind;
+    in-out property <string> path;
+
+    spacing: 4px;
+    min-height: 36px;
+    preferred-height: 36px;
+    vertical-stretch: 0;
+    Text {
+        text: root.label;
+        width: 110px;
+        font-weight: 700;
+        vertical-alignment: center;
+    }
+    LineEdit {
+        text <=> root.path;
+        horizontal-stretch: 1;
+        placeholder-text: root.placeholder;
+    }
+    Button {
+        vertical-stretch: 0;
+        text: "Browse...";
+        clicked => {
+            let picked = FileDialogApi.pick-file(root.kind);
+            if (picked != "") {
+                root.path = picked;
+            }
+        }
+    }
+}
+
+// A row of fixed-height, label-sized buttons; one is lit (radio-style).
+component TabButton inherits Button {
+    in property <bool> active;
+    vertical-stretch: 0;
+    primary: root.active;
 }
 
 export component MainWindow inherits Window {
     title: "rompatch — ROM Patching Tool";
     // Resizable: a preferred size for the first open, plus a floor so the
-    // controls can't be squeezed into nonsense. No max-width/max-height, so
-    // the window can grow freely.
+    // controls can't be squeezed into nonsense. No max, so the window grows.
     preferred-width: 1180px;
     preferred-height: 560px;
     min-width: 900px;
     min-height: 480px;
     background: Palette.background;
 
-    in-out property <string> current-format: "bps";
+    // "apply" | "create"
+    in-out property <string> mode: "apply";
+    // Create tab's format: "bps" | "ips" | "xdelta3"
+    in-out property <string> create-format: "bps";
+
+    // Apply tab (rom-path doubles as Create's "Original ROM").
     in-out property <string> rom-path: "";
     in-out property <string> patch-path: "";
     in-out property <string> output-path: "";
     in-out property <bool> skip-verify: false;
+    // Create tab.
+    in-out property <string> target-path: "";
+    in-out property <string> patch-out-path: "";
+
     in-out property <string> patch-info: "";
     in-out property <string> rom-info: "";
+    in-out property <string> target-info: "";
     in-out property <string> verdict: "";
     in-out property <string> log-text: "";
     in-out property <bool> log-visible: false;
     in-out property <float> progress-value: 0.0;
-    // True while an apply job runs on the worker thread: disables Apply and
+    // True while a job runs on the worker thread: disables Apply/Create and
     // animates the progress bar (the engine does not report progress yet).
     in-out property <bool> busy: false;
 
-    // Sidebar refresh happens on the UI thread the moment a path changes,
-    // whether it was typed, picked in the dialog, or cleared.
+    // Sidebar refresh starts the moment a path changes, whether it was typed,
+    // picked in the dialog, or cleared. Hashing runs on worker threads.
     changed rom-path => { PatchApi.inspect-rom(root.rom-path); }
     changed patch-path => { PatchApi.inspect-patch(root.patch-path); }
+    changed target-path => { PatchApi.inspect-target(root.target-path); }
 
-    // Outer row: left column (tabs + controls) and a sidebar that runs the
-    // full height of the window, top to bottom.
     HorizontalLayout {
         padding: 12px;
         spacing: 8px;
@@ -69,129 +120,138 @@ export component MainWindow inherits Window {
             horizontal-stretch: 1;
             vertical-stretch: 1;
 
-            // ── Format tabs: each sized to its label, not stretched ─
+            // ── Mode tabs ───────────────────────────────────────────
             HorizontalLayout {
                 alignment: start;
                 spacing: 4px;
                 min-height: 36px;
                 preferred-height: 36px;
                 vertical-stretch: 0;
-                // Radio-style: one shared current-format, so only one tab is ever lit.
-                Button {
-                    vertical-stretch: 0;
-                    text: "BPS";
-                    primary: root.current-format == "bps";
-                    clicked => { root.current-format = "bps"; }
+                TabButton {
+                    text: "Apply Patch";
+                    active: root.mode == "apply";
+                    enabled: !root.busy;
+                    clicked => { root.mode = "apply"; }
                 }
-                // Radio-style: one shared current-format, so only one tab is ever lit.
-                Button {
-                    vertical-stretch: 0;
-                    text: "IPS";
-                    primary: root.current-format == "ips";
-                    clicked => { root.current-format = "ips"; }
-                }
-                // Radio-style: one shared current-format, so only one tab is ever lit.
-                Button {
-                    vertical-stretch: 0;
-                    text: "xdelta3";
-                    primary: root.current-format == "xdelta3";
-                    clicked => { root.current-format = "xdelta3"; }
+                TabButton {
+                    text: "Create Patch";
+                    active: root.mode == "create";
+                    enabled: !root.busy;
+                    clicked => { root.mode = "create"; }
                 }
             }
 
-            // ROM picker
-            HorizontalLayout {
-                spacing: 4px;
-                min-height: 36px;
-                preferred-height: 36px;
+            // ── Apply tab ───────────────────────────────────────────
+            if (root.mode == "apply"): VerticalLayout {
+                spacing: 8px;
                 vertical-stretch: 0;
-                Text {
-                    text: "ROM:";
-                    width: 60px;
-                    font-weight: 700;
-                    vertical-alignment: center;
+
+                PathRow {
+                    label: "ROM:";
+                    placeholder: "Select a ROM file...";
+                    kind: "rom";
+                    path <=> root.rom-path;
                 }
-                rom-edit := LineEdit {
-                    text <=> root.rom-path;
-                    horizontal-stretch: 1;
-                    placeholder-text: "Select a ROM file...";
+                PathRow {
+                    label: "Patch:";
+                    placeholder: "Select a patch file (BPS, IPS or xdelta3 — detected automatically)...";
+                    kind: "patch";
+                    path <=> root.patch-path;
+                }
+                PathRow {
+                    label: "Output:";
+                    placeholder: "Auto: \"<rom> (patched)\" in the ROM's folder";
+                    kind: "output";
+                    path <=> root.output-path;
+                }
+                CheckBox {
+                    text: "Skip verification";
+                    checked <=> root.skip-verify;
                 }
                 Button {
+                    text: root.busy ? "Patching..." : "Apply Patch";
+                    min-height: 36px;
+                    preferred-height: 36px;
                     vertical-stretch: 0;
-                    text: "Browse...";
+                    primary: true;
+                    enabled: !root.busy && root.rom-path != "" && root.patch-path != "";
                     clicked => {
-                        root.rom-path = FileDialogApi.pick-file("rom");
+                        PatchApi.apply-patch(root.rom-path, root.patch-path, root.output-path, !root.skip-verify);
                     }
                 }
             }
 
-            // Patch picker
-            HorizontalLayout {
-                spacing: 4px;
-                min-height: 36px;
-                preferred-height: 36px;
+            // ── Create tab ──────────────────────────────────────────
+            if (root.mode == "create"): VerticalLayout {
+                spacing: 8px;
                 vertical-stretch: 0;
-                Text {
-                    text: "Patch:";
-                    width: 60px;
-                    font-weight: 700;
-                    vertical-alignment: center;
+
+                PathRow {
+                    label: "Original ROM:";
+                    placeholder: "The unmodified ROM the patch will apply to...";
+                    kind: "rom";
+                    path <=> root.rom-path;
                 }
-                patch-edit := LineEdit {
-                    text <=> root.patch-path;
-                    horizontal-stretch: 1;
-                    placeholder-text: "Select a patch file...";
+                PathRow {
+                    label: "Modified ROM:";
+                    placeholder: "The hacked / translated ROM...";
+                    kind: "target";
+                    path <=> root.target-path;
                 }
-                Button {
+
+                // Format choice: the one place where picking a format matters.
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 4px;
+                    min-height: 36px;
+                    preferred-height: 36px;
                     vertical-stretch: 0;
-                    text: "Browse...";
-                    clicked => {
-                        root.patch-path = FileDialogApi.pick-file("patch");
+                    Text {
+                        text: "Format:";
+                        width: 110px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    TabButton {
+                        text: "BPS";
+                        active: root.create-format == "bps";
+                        clicked => { root.create-format = "bps"; }
+                    }
+                    TabButton {
+                        text: "IPS";
+                        active: root.create-format == "ips";
+                        clicked => { root.create-format = "ips"; }
+                    }
+                    TabButton {
+                        text: "xdelta3";
+                        active: root.create-format == "xdelta3";
+                        clicked => { root.create-format = "xdelta3"; }
+                    }
+                    Text {
+                        vertical-alignment: center;
+                        color: Palette.foreground;
+                        text: root.create-format == "bps" ? "  Recommended: checks the ROM before patching."
+                            : root.create-format == "ips" ? "  No checksum, ROMs up to 16 MiB."
+                            : "  Best for large ROMs and disc images.";
                     }
                 }
-            }
 
-            // Output path
-            HorizontalLayout {
-                spacing: 4px;
-                min-height: 36px;
-                preferred-height: 36px;
-                vertical-stretch: 0;
-                Text {
-                    text: "Output:";
-                    width: 60px;
-                    font-weight: 700;
-                    vertical-alignment: center;
-                }
-                output-edit := LineEdit {
-                    text <=> root.output-path;
-                    horizontal-stretch: 1;
-                    placeholder-text: "Auto (same folder as ROM)";
+                PathRow {
+                    label: "Patch output:";
+                    placeholder: "Auto: \"<modified rom>.<format>\" in the modified ROM's folder";
+                    kind: "output";
+                    path <=> root.patch-out-path;
                 }
                 Button {
+                    text: root.busy ? "Creating..." : "Create Patch";
+                    min-height: 36px;
+                    preferred-height: 36px;
                     vertical-stretch: 0;
-                    text: "Browse...";
+                    primary: true;
+                    enabled: !root.busy && root.rom-path != "" && root.target-path != "";
                     clicked => {
-                        root.output-path = FileDialogApi.pick-file("output");
+                        PatchApi.create-patch(root.rom-path, root.target-path, root.patch-out-path, root.create-format);
                     }
-                }
-            }
-
-            // Skip verification checkbox
-            CheckBox {
-                text: "Skip verification";
-                checked <=> root.skip-verify;
-            }
-
-            // Apply button
-            Button {
-                text: root.busy ? "Patching..." : "Apply Patch";
-                min-height: 36px;
-                preferred-height: 36px;
-                vertical-stretch: 0;
-                enabled: !root.busy && root.rom-path != "" && root.patch-path != "";
-                clicked => {
-                    PatchApi.apply-patch(root.rom-path, root.patch-path, root.output-path, !root.skip-verify);
                 }
             }
 
@@ -221,9 +281,8 @@ export component MainWindow inherits Window {
                 vertical-stretch: 1;
             }
 
-            // Log area (toggleable). Everything inside is laid out by layouts, and
-            // the ScrollView/Text declare no preferred width, so the log can't
-            // push a width requirement up into the window.
+            // Log area (toggleable). The ScrollView/Text declare no preferred
+            // width, so the log can't push a width requirement up into the window.
             if (root.log-visible): Rectangle {
                 vertical-stretch: 1;
                 horizontal-stretch: 1;
@@ -269,7 +328,7 @@ export component MainWindow inherits Window {
                 spacing: 6px;
                 vertical-stretch: 1;
 
-                if (root.verdict != ""): Rectangle {
+                if (root.mode == "apply" && root.verdict != ""): Rectangle {
                     background: Palette.background;
                     border-radius: 4px;
                     border-width: 1px;
@@ -285,19 +344,19 @@ export component MainWindow inherits Window {
                 }
 
                 Text {
-                    text: "Patch Info";
+                    text: root.mode == "apply" ? "Patch Info" : "Modified ROM Info";
                     font-weight: 700;
                     font-size: 14px;
                     color: Palette.foreground;
                 }
                 Text {
-                    text: root.patch-info;
+                    text: root.mode == "apply" ? root.patch-info : root.target-info;
                     color: Palette.foreground;
                     wrap: word-wrap;
                 }
 
                 Text {
-                    text: "ROM Info";
+                    text: root.mode == "apply" ? "ROM Info" : "Original ROM Info";
                     font-weight: 700;
                     font-size: 14px;
                     color: Palette.foreground;
@@ -307,6 +366,9 @@ export component MainWindow inherits Window {
                     color: Palette.foreground;
                     wrap: word-wrap;
                 }
+
+                // Pushes the sections to the top of the sidebar.
+                Rectangle { vertical-stretch: 1; }
             }
         }
     }
